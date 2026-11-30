@@ -2337,6 +2337,7 @@ class GantryStateMachine:
         self,
         stitcher: CourseMosaicStitcher,
         stack_counts: Dict[str, int],
+        stack_layers: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """Scans the entire course after sorting to confirm zero cubes remain outside stack zones."""
         self.state = "FINAL_SCANNING"
@@ -2386,10 +2387,18 @@ class GantryStateMachine:
                     )
 
                 matched_zone = None
+                alum_colors = {
+                    str(entry.get("color", ""))
+                    for entry in (stack_layers or {}).get("aluminum", [])
+                    if entry.get("color")
+                }
                 for zk, cnt in stack_counts.items():
                     if cnt <= 0 or zk not in self.config.stack_zones_mm:
                         continue
-                    if zk != "aluminum" and det.color != zk:
+                    if zk == "aluminum":
+                        if alum_colors and det.color not in alum_colors:
+                            continue
+                    elif det.color != zk:
                         continue
                     zx, zy, zz = self.config.stack_zones_mm[zk]
                     top_h = max(
@@ -2405,7 +2414,8 @@ class GantryStateMachine:
                         z_scan,
                         target_height_above_surface_mm=top_h,
                     )
-                    if math.hypot(wx_st - zx, wy_st - zy) <= 26.0 or math.hypot(wx - zx, wy - zy) <= 26.0:
+                    match_radius_mm = 15.0 if zk == "aluminum" else 26.0
+                    if math.hypot(wx_st - zx, wy_st - zy) <= match_radius_mm or math.hypot(wx - zx, wy - zy) <= match_radius_mm:
                         matched_zone = zk
                         confirmed_zones[zk] = confirmed_zones.get(zk, 0) + 1
                         break
@@ -2843,7 +2853,9 @@ class GantryStateMachine:
                 after_stitcher = CourseMosaicStitcher(self.config, self.kinematics)
                 t_fscan0 = time.monotonic()
                 final_scan_res = self._run_final_verification_scan(
-                    after_stitcher, dict(self.planner.stack_counts)
+                    after_stitcher,
+                    dict(self.planner.stack_counts),
+                    stack_layers=stack_layers,
                 )
                 phase_durations["final_scan_s"] = round(time.monotonic() - t_fscan0, 2)
                 after_raw = after_stitcher.finalize_raw()

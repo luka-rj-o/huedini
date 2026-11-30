@@ -588,9 +588,15 @@ class VisionPipeline:
 
         green_gate = None
         gr_min = int(getattr(self.config, "green_min_gr_diff", 8))
-        if gr_min > 0 and any(cname == "green" for cname, _ in color_items):
-            gr_diff = cv2.subtract(blurred[:, :, 1], blurred[:, :, 2])
-            _, green_gate = cv2.threshold(gr_diff, gr_min - 1, 255, cv2.THRESH_BINARY)
+        gb_min = int(getattr(self.config, "green_min_gb_diff", 10))
+        if (gr_min > 0 or gb_min > 0) and any(cname == "green" for cname, _ in color_items):
+            if gr_min > 0:
+                gr_diff = cv2.subtract(blurred[:, :, 1], blurred[:, :, 2])
+                _, green_gate = cv2.threshold(gr_diff, gr_min - 1, 255, cv2.THRESH_BINARY)
+            if gb_min > 0:
+                gb_diff = cv2.subtract(blurred[:, :, 1], blurred[:, :, 0])
+                _, gb_thresh = cv2.threshold(gb_diff, gb_min - 1, 255, cv2.THRESH_BINARY)
+                green_gate = gb_thresh if green_gate is None else cv2.bitwise_and(green_gate, gb_thresh)
 
         blue_gate = None
         br_min = int(getattr(self.config, "blue_min_br_diff", 20))

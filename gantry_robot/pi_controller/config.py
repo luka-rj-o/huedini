@@ -247,6 +247,7 @@ class GantryConfig:
     red_min_rg_diff: int = 48  # Excess-red gate (R - G >= 48) captures shadowed red while rejecting MDF wood & shadows
     red_crimson_min_rg_diff: int = 28  # Lower R-G gate on crimson/magenta band (H>=138) for dark/glared red on white pedestal
     green_min_gr_diff: int = 8  # Light excess-green gate (G - R >= 8) keeps 0 FP at low V on white pedestal
+    green_min_gb_diff: int = 10  # Excess-green vs blue gate (G - B >= 10) rejects cool daylight cyan glare on white pedestal
     blue_min_br_diff: int = 20  # Excess-blue gate (B - R >= 20) rejects pale blue reflections/glare on white pedestal
     blue_min_bg_diff: int = 20  # Excess-blue gate (B - G >= 20) rejects cool cyan/gray platform shadows
     hsv_ranges: Dict[str, HSVRange] = field(
@@ -261,8 +262,8 @@ class GantryConfig:
             ),
             "green": HSVRange(
                 name="green",
-                lower1=(36, 40, 24),
-                upper1=(95, 255, 255),
+                lower1=(36, 55, 24),
+                upper1=(86, 255, 255),
                 display_hex="#22c55e",
             ),
             "blue": HSVRange(
