@@ -7,7 +7,7 @@
   <link rel="icon" type="image/png" href="favicon.png?v=2" />
   <link rel="shortcut icon" type="image/png" href="favicon.png?v=2" />
   <link rel="apple-touch-icon" href="favicon.png?v=2" />
-  <link rel="stylesheet" href="styles.css?v=11" />
+  <link rel="stylesheet" href="styles.css?v=24" />
 </head>
 <body>
   <!-- ======================================================================
@@ -268,6 +268,7 @@
           <button class="tab active" data-tab="console" onclick="selectTab('console')">Console</button>
           <button class="tab" data-tab="manual" onclick="selectTab('manual')">Xbox Manual <span class="tab-badge" id="gamepadTabBadge">OFF</span></button>
           <button class="tab" data-tab="reports" onclick="selectTab('reports')">Run Reports <span class="tab-badge" id="reportStatusBadge">—</span></button>
+          <button class="tab" data-tab="validation" onclick="selectTab('validation')">Validation <span class="tab-badge" id="valTabBadge">—</span></button>
           <button class="tab" data-tab="calibration" onclick="selectTab('calibration')">Calibration</button>
           <div class="tabs-spacer"></div>
           <div class="tab-actions" data-for="console">
@@ -282,6 +283,10 @@
             <button class="btn btn-primary btn-xs" onclick="replayLatestReport()">&#9654; Replay Latest in 3D</button>
             <button class="btn btn-ghost btn-xs" onclick="viewLatestReport()">Open Latest</button>
             <button class="btn btn-ghost btn-xs" onclick="downloadLatestReport()">Download JSON</button>
+          </div>
+          <div class="tab-actions hidden" data-for="validation">
+            <button class="btn btn-ghost btn-xs" onclick="fetchValidationSuites()">&#8635; Refresh</button>
+            <button class="btn btn-primary btn-xs" onclick="openLatestValidationSuite()">Open Analytics &amp; Review</button>
           </div>
         </div>
 
@@ -368,6 +373,36 @@
         <div class="tab-pane" data-pane="reports">
           <p id="reportSummaryText" class="report-summary">Click any recorded run below to inspect telemetry or replay in 3D.</p>
           <div class="recent-reports-list" id="recentReportsList"></div>
+        </div>
+
+        <div class="tab-pane" data-pane="validation">
+          <div class="val-controls-bar">
+            <label class="val-field">
+              <span>Trials</span>
+              <input id="valTrialsInput" type="number" min="1" max="100" value="5" />
+            </label>
+            <label class="val-field">
+              <span>Spacing (mm)</span>
+              <input id="valSpacingInput" type="number" min="34" max="58" step="1" value="44" />
+            </label>
+            <label class="inline-check" title="Re-home and run 4-ArUco calibration at the start of every trial">
+              <input type="checkbox" id="valRecalCheck" checked /> Re-cal each trial
+            </label>
+            <label class="inline-check" title="Randomize cube rotations (0–85°) when de-sorting">
+              <input type="checkbox" id="valRandRotCheck" checked /> Random angles
+            </label>
+            <label class="inline-check" title="Allow de-sorting cubes cleanly onto the raised aluminum pedestal">
+              <input type="checkbox" id="valPedestalCheck" checked /> Allow pedestal
+            </label>
+            <div class="val-btn-group">
+              <button id="valStartBtn" class="btn btn-primary btn-xs" onclick="startValidationSuite()">&#9654; Start Validation</button>
+              <button id="valStopBtn" class="btn btn-secondary btn-xs is-warning hidden" onclick="stopValidationSuite()">&#9632; Stop After Trial</button>
+            </div>
+          </div>
+          <div id="valLiveStrip" class="val-live-strip">
+            <span class="muted">Configure trial count and click Start Validation to run automated sort → verify → de-sort cycles.</span>
+          </div>
+          <div class="recent-reports-list" id="valSuitesList"></div>
         </div>
 
         <div class="tab-pane" data-pane="calibration">
@@ -482,6 +517,7 @@
       </div>
       <div class="modal-body" id="modalReportBody"></div>
       <div class="modal-foot">
+        <button id="modalDeleteReportBtn" class="btn btn-danger-ghost" onclick="deleteActiveModalReport()" title="Permanently delete this report from the Raspberry Pi">Delete</button>
         <button class="btn btn-secondary" onclick="replayModalReport()">&#9654; Replay in 3D</button>
         <a id="modalDownloadBtn" class="btn btn-primary" href="#" target="_blank">Download JSON</a>
         <button class="btn btn-ghost" onclick="closeReportModal()">Close</button>
@@ -763,6 +799,127 @@
     </div>
   </div>
 
+  <!-- Validation Analytics, Heatmaps & Stitched Image Review Modal -->
+  <div id="validationModal" class="modal" style="display:none" onclick="if (event.target === this) closeValidationModal()">
+    <div class="modal-content val-modal-content">
+      <div class="modal-head">
+        <div class="val-modal-title-wrap">
+          <h3 id="valModalTitle">Validation Suite Analytics</h3>
+          <span id="valModalStatusPill" class="pill pill-dim">—</span>
+        </div>
+        <div class="val-modal-head-actions">
+          <a id="valDlJsonBtn" class="btn btn-ghost btn-xs" href="#" target="_blank">JSON</a>
+          <a id="valDlCubesCsvBtn" class="btn btn-ghost btn-xs" href="#" target="_blank">Cubes CSV</a>
+          <a id="valDlTrialsCsvBtn" class="btn btn-ghost btn-xs" href="#" target="_blank">Trials CSV</a>
+          <a id="valDlMdBtn" class="btn btn-ghost btn-xs" href="#" target="_blank">Markdown</a>
+          <button id="valDeleteSuiteBtn" class="btn btn-danger-ghost btn-xs" onclick="deleteActiveValidationSuite()" title="Permanently delete this validation suite from the Raspberry Pi">Delete</button>
+          <button class="modal-close" onclick="closeValidationModal()" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="val-subtabs" role="tablist">
+        <button class="val-subtab active" data-valtab="overview" onclick="selectValSubtab('overview')">Overview &amp; Stats</button>
+        <button class="val-subtab" data-valtab="heatmaps" onclick="selectValSubtab('heatmaps')">Spatial Heatmaps</button>
+        <button class="val-subtab" data-valtab="inspector" onclick="selectValSubtab('inspector')">Trial Inspector &amp; Stitched Before/After</button>
+      </div>
+      <div class="modal-body val-modal-body">
+        <div class="val-subpane active" data-valpane="overview" id="valOverviewBody"></div>
+
+        <div class="val-subpane" data-valpane="heatmaps">
+          <div class="val-heatmap-toolbar">
+            <div class="segmented" id="valHeatmapLayerBar">
+              <button class="seg active" data-layer="all_errors" onclick="selectValHeatmapLayer('all_errors')">All Errors</button>
+              <button class="seg" data-layer="detection" onclick="selectValHeatmapLayer('detection')">Detection</button>
+              <button class="seg" data-layer="pick" onclick="selectValHeatmapLayer('pick')">Pick/Drop Retries</button>
+              <button class="seg" data-layer="fine_align" onclick="selectValHeatmapLayer('fine_align')">Fine-Align Err (mm)</button>
+              <button class="seg" data-layer="load_cell" onclick="selectValHeatmapLayer('load_cell')">Load-Cell</button>
+              <button class="seg" data-layer="coverage" onclick="selectValHeatmapLayer('coverage')">Sample Coverage</button>
+            </div>
+            <span id="valHeatmapCountPill" class="pill pill-dim">0 events</span>
+          </div>
+          <div class="val-heatmap-layout">
+            <div class="val-heatmap-canvas-wrap">
+              <canvas id="valHeatmapCanvas"></canvas>
+              <div id="valHeatmapTooltip" class="val-heatmap-tooltip hidden"></div>
+            </div>
+            <div class="val-heatmap-side">
+              <h4>Spatial Events</h4>
+              <div id="valHeatmapEventsList" class="val-events-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="val-subpane" data-valpane="inspector">
+          <div class="val-trial-pills" id="valTrialPills"></div>
+          <div class="val-viewer-toolbar">
+            <div class="segmented">
+              <button class="seg active" id="valCmpSideBtn" onclick="setValImgCompareMode('side')">Side-by-Side</button>
+              <button class="seg" id="valCmpSliderBtn" onclick="setValImgCompareMode('slider')">Before/After Slider</button>
+            </div>
+            <div class="segmented">
+              <button class="seg active" id="valOvlAnnBtn" onclick="setValImgOverlayMode('annotated')">Annotated</button>
+              <button class="seg" id="valOvlRawBtn" onclick="setValImgOverlayMode('raw')">Clean Raw Mosaic</button>
+            </div>
+            <span class="muted" id="valImgHintText">Click either stitched mosaic to zoom full-size.</span>
+          </div>
+
+          <div id="valSideBySideWrap" class="val-img-grid">
+            <div class="val-img-card">
+              <div class="val-img-head">BEFORE SORT (Initial Scan Mosaic)</div>
+              <img id="valBeforeImg" alt="Before Sort Course Mosaic" onclick="openValLightbox(this.src, 'Before Sort — Stitched Course Mosaic')" />
+            </div>
+            <div class="val-img-card">
+              <div class="val-img-head">AFTER SORT (Final Verification Scan Mosaic)</div>
+              <img id="valAfterImg" alt="After Sort Course Mosaic" onclick="openValLightbox(this.src, 'After Sort — Final Verification Mosaic')" />
+            </div>
+          </div>
+
+          <div id="valSliderWrap" class="val-swipe-wrap hidden">
+            <div class="val-swipe-stage" id="valSwipeStage">
+              <img id="valSwipeAfterImg" class="val-swipe-base" alt="After Sort" />
+              <div id="valSwipeBeforeClip" class="val-swipe-clip">
+                <img id="valSwipeBeforeImg" alt="Before Sort" />
+              </div>
+              <div id="valSwipeDivider" class="val-swipe-divider"></div>
+              <span class="val-swipe-lbl val-swipe-lbl-l">BEFORE</span>
+              <span class="val-swipe-lbl val-swipe-lbl-r">AFTER</span>
+            </div>
+            <input id="valSwipeRange" type="range" min="0" max="100" value="50" oninput="onValSwipeSlider(this.value)" />
+          </div>
+
+          <div class="val-review-bar">
+            <span class="k">Human Verification</span>
+            <select id="valReviewVerdict">
+              <option value="unreviewed">Unreviewed</option>
+              <option value="confirmed_accurate">Confirmed Accurate</option>
+              <option value="discrepancy_found">Discrepancy Found</option>
+            </select>
+            <input id="valReviewNotes" type="text" placeholder="Optional human verification notes (e.g. missed shadow, false alum)..." />
+            <button class="btn btn-primary btn-xs" onclick="saveValTrialReview()">Save Verification</button>
+            <span id="valReviewSavedBadge" class="pill pill-dim">Unreviewed</span>
+          </div>
+
+          <div id="valTrialDetailsBody"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" onclick="closeValidationModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stitched Mosaic Zoom Lightbox -->
+  <div id="valImageLightbox" class="modal" style="display:none;z-index:80" onclick="if (event.target === this) closeValLightbox()">
+    <div class="modal-content" style="width:min(1180px,95vw);max-height:94vh">
+      <div class="modal-head">
+        <h3 id="valLightboxTitle">Course Mosaic</h3>
+        <button class="modal-close" onclick="closeValLightbox()">&times;</button>
+      </div>
+      <div class="modal-body" style="padding:12px;align-items:center">
+        <img id="valLightboxImg" alt="Zoomed Mosaic" style="max-width:100%;max-height:78vh;border-radius:8px;border:1px solid var(--border)" />
+      </div>
+    </div>
+  </div>
+
   <div id="camBackdrop" class="cam-backdrop" onclick="toggleCamExpand(false)"></div>
 
   <!-- Local Vendor Three.js (Zero Internet Dependency on Pi LAN) -->
@@ -772,6 +929,6 @@
   <script src="assets/vendor/STLLoader.js"></script>
   <script src="assets/vendor/GLTFLoader.js"></script>
   <script src="assets/vendor/3MFLoader.js"></script>
-  <script src="app.js?v=21"></script>
+  <script src="app.js?v=24"></script>
 </body>
 </html>

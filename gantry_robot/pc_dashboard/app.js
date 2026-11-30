@@ -166,12 +166,12 @@ function isOpen() {
 }
 
 function sendCmd(command, extra = {}) {
-  const clearsPreview = ["START_SCAN", "RESET", "HOME_ALL", "JOG_AXIS", "FREE_MOTORS", "WAKE_MOTORS", "EMERGENCY_STOP", "TOGGLE_MANUAL_MODE", "SET_MODE"];
+  const clearsPreview = ["START_SCAN", "START_VALIDATION", "RESET", "HOME_ALL", "JOG_AXIS", "FREE_MOTORS", "WAKE_MOTORS", "EMERGENCY_STOP", "TOGGLE_MANUAL_MODE", "SET_MODE"];
   if (clearsPreview.includes(command)) {
     exitReplayMode();
     sandboxPreviewActive = false;
     setSyncButtonVisible(false);
-    if (command === "START_SCAN" || command === "RESET") {
+    if (command === "START_SCAN" || command === "START_VALIDATION" || command === "RESET") {
       clearTrail();
       clear3DBlockPool();
     }
@@ -488,9 +488,14 @@ function selectTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === name));
   document.querySelectorAll(".tab-actions").forEach((a) => a.classList.toggle("hidden", a.dataset.for !== name));
-  document.querySelector(".drawer")?.classList.toggle("is-manual-tab", name === "manual");
+  const drawerEl = document.querySelector(".drawer");
+  if (drawerEl) {
+    drawerEl.classList.toggle("is-manual-tab", name === "manual");
+    drawerEl.classList.toggle("is-validation-tab", name === "validation");
+  }
   if (typeof resizeAll === "function") requestAnimationFrame(resizeAll);
   if (name === "reports") fetchRecentReports();
+  if (name === "validation") fetchValidationSuites();
 }
 
 // ============================================================================
@@ -739,6 +744,7 @@ function updateUI(data, prevState) {
   }
 
   updateManualModeUI(data);
+  if (typeof updateValidationLiveUI === "function") updateValidationLiveUI(data);
 }
 
 function renderBlocksTable(blocks) {
@@ -2178,13 +2184,45 @@ function renderRecentReportsList(reports) {
       .slice(0, 15)
       .map(
         (r) => `
-      <button class="recent-report-pill ${r.run_id === activeReportId ? "active" : ""}" onclick="viewReport('${r.run_id}')" title="Click to inspect or replay ${r.run_id}">
-        <span class="${r.status === "COMPLETED" ? "ok" : ""}">${r.status === "COMPLETED" ? "✓" : "•"}</span>
-        ${r.run_id.replace("run_", "")}
-        <span class="muted">${r.blocks_picked || r.blocks_cataloged || 0} blk</span>
-      </button>`
+      <span class="recent-report-pill-group ${r.run_id === activeReportId ? "active" : ""}">
+        <button class="recent-report-pill" onclick="viewReport('${r.run_id}')" title="Click to inspect or replay ${r.run_id}">
+          <span class="${r.status === "COMPLETED" ? "ok" : ""}">${r.status === "COMPLETED" ? "✓" : "•"}</span>
+          ${r.run_id.replace("run_", "")}
+          <span class="muted">${r.blocks_picked || r.blocks_cataloged || 0} blk</span>
+        </button>
+        <button class="pill-del-btn" onclick="deleteRunReport('${r.run_id}', event)" title="Delete ${r.run_id} from Pi">&times;</button>
+      </span>`
       )
       .join("");
+  }
+}
+
+async function deleteRunReport(runId, ev = null) {
+  if (ev) ev.stopPropagation();
+  if (!runId) return;
+  if (!window.confirm(`Permanently delete run report "${runId}" from the Raspberry Pi?`)) return;
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/reports/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    if (!res.ok) {
+      let msg = `Failed to delete ${runId}`;
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch (_) {}
+      alert(msg);
+      return;
+    }
+    if (currentModalReport && currentModalReport.run_id === runId) {
+      currentModalReport = null;
+      closeReportModal();
+    }
+    if (activeReportId === runId) activeReportId = null;
+    await fetchRecentReports();
+  } catch (err) {
+    alert(`Delete failed: ${err.message}`);
+  }
+}
+
+function deleteActiveModalReport() {
+  if (currentModalReport && currentModalReport.run_id) {
+    deleteRunReport(currentModalReport.run_id);
   }
 }
 
@@ -2564,6 +2602,12 @@ function resizeAll() {
       eyeCam.aspect = w / h;
       eyeCam.updateProjectionMatrix();
     }
+  }
+  const valModal = $("validationModal");
+  if (valModal && valModal.style.display !== "none" && typeof activeValSuite !== "undefined" && activeValSuite) {
+    drawValMassChart(activeValSuite);
+    drawValTrendChart(activeValSuite);
+    renderValHeatmap();
   }
 }
 
@@ -3265,6 +3309,1023 @@ function pollBrowserGamepad() {
 }
 
 // ============================================================================
+//  VALIDATION SUITE RUNNER, ANALYTICS, HEATMAPS & BEFORE/AFTER REVIEWER
+// ============================================================================
+let cachedValSuites = [];
+let activeValSuite = null;
+let activeValTrial = null;
+let activeValHeatmapLayer = "all_errors";
+let activeValHeatmapPoints = [];
+let valMassHitPoints = [];
+let valTrendHitPoints = [];
+let valMassHoveredIdx = -1;
+let valTrendHoveredIdx = -1;
+let valImgCompareMode = "side";
+let valImgOverlayMode = "annotated";
+let prevValRunning = false;
+let lastValTrendSig = "";
+
+function startValidationSuite() {
+  if (!isOpen()) {
+    alert("Not connected to Raspberry Pi WebSocket server.");
+    return;
+  }
+  const trials = clamp(parseInt($("valTrialsInput")?.value || "5", 10) || 5, 1, 100);
+  const spacing = clamp(parseFloat($("valSpacingInput")?.value || "44") || 44, 34, 58);
+  const recal = !!$("valRecalCheck")?.checked;
+  const randRot = !!$("valRandRotCheck")?.checked;
+  const allowPedestal = $("valPedestalCheck") ? !!$("valPedestalCheck").checked : true;
+  sendCmd("START_VALIDATION", {
+    config: {
+      num_trials: trials,
+      min_cube_spacing_mm: spacing,
+      recalibrate_each_trial: recal,
+      random_rotations: randRot,
+      allow_aluminum_pedestal_scatter: allowPedestal,
+    },
+  });
+}
+
+function stopValidationSuite() {
+  sendCmd("STOP_VALIDATION");
+}
+
+function updateValidationLiveUI(data) {
+  const val = data.validation || {};
+  const running = !!val.running;
+  const startBtn = $("valStartBtn");
+  const stopBtn = $("valStopBtn");
+  const badge = $("valTabBadge");
+  const strip = $("valLiveStrip");
+
+  if (startBtn) startBtn.classList.toggle("hidden", running);
+  if (stopBtn) stopBtn.classList.toggle("hidden", !running);
+
+  if (badge) {
+    if (running) {
+      badge.textContent = `T${val.current_trial || 0}/${val.total_trials || 0}`;
+      badge.className = "tab-badge run";
+    } else if (cachedValSuites.length > 0) {
+      const latest = cachedValSuites[0];
+      badge.textContent = `${latest.trials_completed || 0}/${latest.trials_target || 0}`;
+      badge.className = `tab-badge ${latest.status === "COMPLETED" ? "ok" : "err"}`;
+    } else {
+      badge.textContent = "—";
+      badge.className = "tab-badge";
+    }
+  }
+
+  if (strip) {
+    if (running) {
+      const pv = val.aggregate_preview || {};
+      const detStr = pv.detection_accuracy_pct != null ? `${pv.detection_accuracy_pct}%` : "—";
+      const alStr = pv.aluminum_accuracy_pct != null ? `${pv.aluminum_accuracy_pct}%` : "—";
+      const placeMed = pv.median_place_s ?? pv.mean_place_s;
+      const timeStr = placeMed != null ? `${Number(placeMed).toFixed(2)}s` : "—";
+      strip.innerHTML = `
+        <span class="pill pill-accent">${val.phase || "RUNNING"}</span>
+        <span>Suite <b>${val.suite_id || ""}</b> · Trial <b>${val.current_trial || 0}/${val.total_trials || 0}</b></span>
+        <span>Det: <b>${detStr}</b></span>
+        <span>Alum Acc: <b>${alStr}</b></span>
+        <span>Median Place: <b>${timeStr}</b></span>
+        ${val.stop_requested ? `<span class="pill pill-warning">Stopping after trial…</span>` : ""}
+      `;
+    } else if (cachedValSuites.length > 0) {
+      const s = cachedValSuites[0];
+      const placeMed = s.median_place_s ?? s.mean_place_s;
+      strip.innerHTML = `
+        <span>Latest <b>${s.suite_id}</b> (${s.status})</span>
+        <span>Trials: <b>${s.trials_completed}/${s.trials_target}</b></span>
+        <span>Det: <b>${s.detection_accuracy_pct != null ? s.detection_accuracy_pct + "%" : "—"}</b></span>
+        <span>Alum: <b>${s.aluminum_accuracy_pct != null ? s.aluminum_accuracy_pct + "%" : "—"}</b></span>
+        <span>Median Place: <b>${placeMed != null ? Number(placeMed).toFixed(2) + "s" : "—"}</b></span>
+      `;
+    } else {
+      strip.innerHTML = "<span class='muted'>Configure trial count and click Start Validation to run automated sort → verify → de-sort cycles.</span>";
+    }
+  }
+
+  const sig = `${val.suite_id || ""}|${val.current_trial || 0}|${running}`;
+  if ((prevValRunning && !running) || (running && sig !== lastValTrendSig)) {
+    lastValTrendSig = sig;
+    setTimeout(fetchValidationSuites, 400);
+  }
+  prevValRunning = running;
+}
+
+async function fetchValidationSuites() {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/validation/suites`);
+    if (!res.ok) return;
+    cachedValSuites = await res.json();
+    renderValidationSuitesList(cachedValSuites);
+    updateValidationLiveUI(latestState);
+  } catch (err) {
+    console.debug("fetchValidationSuites error:", err);
+  }
+}
+
+function renderValidationSuitesList(suites) {
+  const listEl = $("valSuitesList");
+  if (!listEl) return;
+  if (!suites || suites.length === 0) {
+    listEl.innerHTML = "<span class='muted'>No cached validation suites yet.</span>";
+    return;
+  }
+  listEl.innerHTML = suites
+    .slice(0, 14)
+    .map((s) => {
+      const ok = s.status === "COMPLETED";
+      const detStr = s.detection_accuracy_pct != null ? `${s.detection_accuracy_pct}% det` : "";
+      const alStr = s.aluminum_accuracy_pct != null ? `${s.aluminum_accuracy_pct}% Al` : "";
+      const isAct = activeValSuite && activeValSuite.suite_id === s.suite_id;
+      return `
+        <span class="recent-report-pill-group ${isAct ? "active" : ""}">
+          <button class="recent-report-pill" onclick="openValidationSuite('${s.suite_id}')" title="Inspect analytics, heatmaps & stitched images for ${s.suite_id}">
+            <span class="${ok ? "ok" : ""}">${ok ? "✓" : "•"}</span>
+            ${s.suite_id.replace("suite_", "")}
+            <span class="muted">${s.trials_completed}/${s.trials_target} · ${detStr} ${alStr}</span>
+          </button>
+          <button class="pill-del-btn" onclick="deleteValidationSuite('${s.suite_id}', event)" title="Delete ${s.suite_id} from Pi">&times;</button>
+        </span>`;
+    })
+    .join("");
+}
+
+async function deleteValidationSuite(suiteId, ev = null) {
+  if (ev) ev.stopPropagation();
+  if (!suiteId) return;
+  if (!window.confirm(`Permanently delete validation suite "${suiteId}" and all its cached images from the Raspberry Pi?`)) {
+    return;
+  }
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(suiteId)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      let msg = `Failed to delete ${suiteId}`;
+      try { const j = await res.json(); if (j?.error) msg = j.error; } catch (_) {}
+      alert(msg);
+      return;
+    }
+    if (activeValSuite && activeValSuite.suite_id === suiteId) {
+      activeValSuite = null;
+      activeValTrial = null;
+      closeValidationModal();
+    }
+    await fetchValidationSuites();
+  } catch (err) {
+    alert(`Delete failed: ${err.message}`);
+  }
+}
+
+function deleteActiveValidationSuite() {
+  if (activeValSuite && activeValSuite.suite_id) {
+    deleteValidationSuite(activeValSuite.suite_id);
+  }
+}
+
+async function openLatestValidationSuite() {
+  if (!cachedValSuites.length) await fetchValidationSuites();
+  if (!cachedValSuites.length) {
+    alert("No validation suites cached yet. Run Start Validation first.");
+    return;
+  }
+  await openValidationSuite(cachedValSuites[0].suite_id);
+}
+
+async function openValidationSuite(suiteId) {
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(suiteId)}`);
+    if (!res.ok) {
+      alert(`Suite ${suiteId} not found.`);
+      return;
+    }
+    activeValSuite = await res.json();
+    showValidationModal(activeValSuite);
+  } catch (err) {
+    alert(`Failed to load validation suite: ${err.message}`);
+  }
+}
+
+function closeValidationModal() {
+  const m = $("validationModal");
+  if (m) m.style.display = "none";
+}
+
+function openValLightbox(src, caption) {
+  if (!src) return;
+  setText("valLightboxTitle", caption || "Course Mosaic");
+  const img = $("valLightboxImg");
+  if (img) img.src = src;
+  const lb = $("valImageLightbox");
+  if (lb) lb.style.display = "flex";
+}
+
+function closeValLightbox() {
+  const lb = $("valImageLightbox");
+  if (lb) lb.style.display = "none";
+}
+
+function selectValSubtab(tabName) {
+  document.querySelectorAll(".val-subtab").forEach((b) => b.classList.toggle("active", b.dataset.valtab === tabName));
+  document.querySelectorAll(".val-subpane").forEach((p) => p.classList.toggle("active", p.dataset.valpane === tabName));
+  if (tabName === "overview" && activeValSuite) {
+    requestAnimationFrame(() => {
+      drawValMassChart(activeValSuite);
+      drawValTrendChart(activeValSuite);
+    });
+  } else if (tabName === "heatmaps" && activeValSuite) {
+    requestAnimationFrame(() => renderValHeatmap());
+  }
+}
+
+function showValidationModal(suite) {
+  const modal = $("validationModal");
+  if (!modal) return;
+  const base = `${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(suite.suite_id)}`;
+  setText("valModalTitle", `Validation Suite · ${suite.suite_id}`);
+  const stPill = $("valModalStatusPill");
+  if (stPill) {
+    stPill.textContent = `${suite.status} · ${suite.trials_completed}/${suite.trials_target} trials`;
+    stPill.className = `pill ${suite.status === "COMPLETED" ? "pill-success" : suite.status === "RUNNING" ? "pill-accent" : "pill-warning"}`;
+  }
+  const setHref = (id, path) => { const el = $(id); if (el) el.href = `${base}${path}`; };
+  setHref("valDlJsonBtn", "/download");
+  setHref("valDlCubesCsvBtn", "/csv/cubes");
+  setHref("valDlTrialsCsvBtn", "/csv/trials");
+  setHref("valDlMdBtn", "/md");
+
+  renderValOverview(suite);
+  renderValTrialPills(suite);
+
+  const trialsIdx = suite.trials_index || [];
+  if (trialsIdx.length > 0) {
+    loadValTrial(trialsIdx[0].trial_num);
+  } else {
+    setText("valTrialDetailsBody", "");
+  }
+
+  modal.style.display = "flex";
+  selectValSubtab("overview");
+}
+
+function fmtStat(v, suffix = "", decimals = 2) {
+  return v != null && Number.isFinite(Number(v)) ? `${Number(v).toFixed(decimals)}${suffix}` : "—";
+}
+
+function renderValOverview(suite) {
+  const body = $("valOverviewBody");
+  if (!body) return;
+  const agg = suite.aggregate;
+  if (!agg) {
+    body.innerHTML = "<p class='muted'>No completed trials yet in this suite.</p>";
+    return;
+  }
+  const det = agg.detection || {};
+  const lc = agg.load_cell || {};
+  const tm = agg.timing || {};
+  const place = tm.cube_placement_s || {};
+  const fineErr = det.fine_align_err_mm || {};
+  const mech = agg.mechanical || {};
+  const cal = agg.calibration || {};
+
+  const phaseRows = [
+    ["Calibration", tm.calibration_s],
+    ["Initial Scan", tm.scan_s],
+    ["Sort & Stack", tm.sort_s],
+    ["Final Verification Scan", tm.final_scan_s],
+    ["De-Sort Randomize", tm.desort_s],
+    ["Total Trial", tm.trial_total_s],
+  ];
+  const cubePhaseRows = [
+    ["Fine Align", tm.fine_align_s],
+    ["Pick + Auto-Tare", tm.pick_tare_s],
+    ["HX711 Weigh", tm.weigh_s],
+    ["Transit + Stack", tm.stack_s],
+    ["Full Cube Placement", place],
+  ];
+
+  body.innerHTML = `
+    <div class="val-kpi-grid">
+      <div class="val-kpi-card">
+        <span class="k">Detection Accuracy</span>
+        <span class="v" style="color:${(det.detection_accuracy_pct || 0) >= 95 ? "var(--success)" : "var(--warning)"}">${fmtStat(det.detection_accuracy_pct, "%", 1)}</span>
+        <span class="sub">${det.detected_cubes || 0}/${det.expected_cubes || 0} · Missed ${det.missed_cubes || 0} · FP ${det.false_positives || 0}</span>
+      </div>
+      <div class="val-kpi-card">
+        <span class="k">Aluminum Load-Cell Acc</span>
+        <span class="v" style="color:${(lc.accuracy_pct || 0) >= 95 ? "var(--success)" : "var(--warning)"}">${fmtStat(lc.accuracy_pct, "%", 1)}</span>
+        <span class="sub">F1 ${fmtStat(lc.f1_pct, "%", 1)} · Margin ${fmtStat(lc.decision_margin_g, " g", 2)}</span>
+      </div>
+      <div class="val-kpi-card">
+        <span class="k">Median Placement Time</span>
+        <span class="v">${fmtStat(place.median ?? place.mean, " s", 2)}</span>
+        <span class="sub">Min ${fmtStat(place.min, "s", 2)} · Max ${fmtStat(place.max, "s", 2)} · P95 ${fmtStat(place.p95, "s", 2)}</span>
+      </div>
+      <div class="val-kpi-card">
+        <span class="k">Clean Final Scans</span>
+        <span class="v">${fmtStat(det.clean_final_scan_rate_pct, "%", 1)}</span>
+        <span class="sub">${det.clean_final_scans || 0}/${agg.trials_completed || 0} clean · Leftovers ${det.total_leftovers || 0}</span>
+      </div>
+      <div class="val-kpi-card">
+        <span class="k">Perfect Trial Rate</span>
+        <span class="v">${fmtStat(mech.perfect_trial_rate_pct, "%", 1)}</span>
+        <span class="sub">${mech.perfect_trial_count || 0}/${agg.trials_completed || 0} · 1st-try ${fmtStat(mech.first_try_pick_rate_pct, "%", 1)}</span>
+      </div>
+      <div class="val-kpi-card">
+        <span class="k">Fine-Align &amp; Speed</span>
+        <span class="v">${fmtStat(fineErr.median ?? fineErr.mean, " mm", 2)}</span>
+        <span class="sub">Hit ${fmtStat(det.fine_align_hit_rate_pct, "%", 1)} · ${fmtStat(tm.cubes_per_min, " blk/min", 1)}</span>
+      </div>
+    </div>
+
+    <div class="val-charts-grid">
+      <div class="val-chart-box">
+        <h4>Load-Cell Aluminum Confusion Matrix (Post-Hoc Blind Check)</h4>
+        <table class="val-cm-table">
+          <thead><tr><th>Actual \ Predicted</th><th>Aluminum (&gt;17.5g)</th><th>Plastic (&le;17.5g)</th></tr></thead>
+          <tbody>
+            <tr><th>Aluminum (Red Al)</th><td class="val-cm-ok">TP: ${lc.tp || 0}</td><td class="${(lc.fn || 0) > 0 ? "val-cm-bad" : ""}">FN: ${lc.fn || 0}</td></tr>
+            <tr><th>Plastic (9 Cubes)</th><td class="${(lc.fp || 0) > 0 ? "val-cm-bad" : ""}">FP: ${lc.fp || 0}</td><td class="val-cm-ok">TN: ${lc.tn || 0}</td></tr>
+          </tbody>
+        </table>
+        <div class="report-grid-kv">
+          <div><span class="kv-label">Precision / Recall</span><span class="kv-val">${fmtStat(lc.precision_pct, "%", 1)} / ${fmtStat(lc.recall_pct, "%", 1)}</span></div>
+          <div><span class="kv-label">Specificity / Tare OK</span><span class="kv-val">${fmtStat(lc.specificity_pct, "%", 1)} / ${fmtStat(lc.tare_success_rate_pct, "%", 1)}</span></div>
+          <div><span class="kv-label">Repeat-Weigh Spread</span><span class="kv-val">${fmtStat((lc.repeat_weigh_delta_g || {}).median ?? (lc.repeat_weigh_delta_g || {}).mean, " g", 2)}</span></div>
+        </div>
+      </div>
+
+      <div class="val-chart-box">
+        <h4>Mass Distribution by Color vs. 17.5 g Threshold</h4>
+        <div class="val-chart-canvas-wrap">
+          <canvas id="valMassChart" class="val-chart-canvas"></canvas>
+          <div id="valMassTooltip" class="val-heatmap-tooltip hidden"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="val-charts-grid">
+      <div class="val-chart-box">
+        <h4>Per-Trial Cube Placement Time (Median / Min / Max)</h4>
+        <div class="val-chart-canvas-wrap">
+          <canvas id="valTrendChart" class="val-chart-canvas"></canvas>
+          <div id="valTrendTooltip" class="val-heatmap-tooltip hidden"></div>
+        </div>
+      </div>
+      <div class="val-chart-box">
+        <h4>Timing Breakdown &amp; Calibration Repeatability</h4>
+        <table class="modal-table">
+          <thead><tr><th>Stage / Metric</th><th>Median</th><th>Min</th><th>Max</th><th>Mean</th></tr></thead>
+          <tbody>
+            ${cubePhaseRows.map(([lbl, st]) => `
+              <tr><td>${lbl}</td><td>${fmtStat(st?.median ?? st?.mean, "s")}</td><td>${fmtStat(st?.min, "s")}</td><td>${fmtStat(st?.max, "s")}</td><td>${fmtStat(st?.mean, "s")}</td></tr>
+            `).join("")}
+            ${phaseRows.map(([lbl, st]) => `
+              <tr><td>${lbl}</td><td>${fmtStat(st?.median ?? st?.mean, "s", 1)}</td><td>${fmtStat(st?.min, "s", 1)}</td><td>${fmtStat(st?.max, "s", 1)}</td><td>${fmtStat(st?.mean, "s", 1)}</td></tr>
+            `).join("")}
+            <tr><td>Cam Origin X / Y</td><td colspan="2">${fmtStat(cal.cam_origin_x_mm?.median ?? cal.cam_origin_x_mm?.mean, " mm")} / ${fmtStat(cal.cam_origin_y_mm?.median ?? cal.cam_origin_y_mm?.mean, " mm")}</td><td colspan="2">σ ${fmtStat(cal.cam_origin_x_mm?.std, "")} / ${fmtStat(cal.cam_origin_y_mm?.std, "")}</td></tr>
+            <tr><td>Cam Skew / Plate Yaw</td><td colspan="2">${fmtStat(cal.cam_skew_deg?.median ?? cal.cam_skew_deg?.mean, "°")} / ${fmtStat(cal.plate_yaw_deg?.median ?? cal.plate_yaw_deg?.mean, "°")}</td><td colspan="2">RMS ${fmtStat(cal.residual_rms_mm?.median ?? cal.residual_rms_mm?.mean, " mm", 3)}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  valMassHoveredIdx = -1;
+  valTrendHoveredIdx = -1;
+  bindValChartTooltipEvents();
+}
+
+function positionValTooltip(tip, wrapRect, xPx, yPx) {
+  if (!tip) return;
+  tip.classList.remove("hidden");
+  const tipW = tip.offsetWidth || 200;
+  const tipH = tip.offsetHeight || 26;
+  const left = clamp(xPx + 12, 6, Math.max(6, wrapRect.width - tipW - 6));
+  const top = clamp(yPx - tipH - 8, 6, Math.max(6, wrapRect.height - tipH - 6));
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function bindValChartTooltipEvents() {
+  const massCanvas = $("valMassChart");
+  if (massCanvas && !massCanvas.dataset.hoverBound) {
+    massCanvas.dataset.hoverBound = "1";
+    massCanvas.addEventListener("mousemove", (e) => {
+      const tip = $("valMassTooltip");
+      if (!tip || !activeValSuite || !valMassHitPoints.length) return;
+      const rect = massCanvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      let bestIdx = -1;
+      let bestD = 14;
+      valMassHitPoints.forEach((pt, idx) => {
+        const d = Math.hypot(pt.px - mx, pt.py - my);
+        if (d < bestD) { bestD = d; bestIdx = idx; }
+      });
+      if (bestIdx !== valMassHoveredIdx) {
+        valMassHoveredIdx = bestIdx;
+        drawValMassChart(activeValSuite);
+      }
+      if (bestIdx >= 0) {
+        const s = valMassHitPoints[bestIdx].s;
+        const coords = (s.x_mm != null && s.y_mm != null) ? ` · (${Number(s.x_mm).toFixed(0)}, ${Number(s.y_mm).toFixed(0)}) mm` : "";
+        tip.textContent = `T${s.trial_num ?? "?"} · #${s.block_id ?? "?"} ${String(s.color || "").toUpperCase()} · ${Number(s.mass_g).toFixed(2)} g [${s.mass_class || "—"}]${coords}`;
+        positionValTooltip(tip, rect, valMassHitPoints[bestIdx].px, valMassHitPoints[bestIdx].py);
+      } else {
+        tip.classList.add("hidden");
+      }
+    });
+    massCanvas.addEventListener("mouseleave", () => {
+      $("valMassTooltip")?.classList.add("hidden");
+      if (valMassHoveredIdx !== -1 && activeValSuite) {
+        valMassHoveredIdx = -1;
+        drawValMassChart(activeValSuite);
+      }
+    });
+  }
+
+  const trendCanvas = $("valTrendChart");
+  if (trendCanvas && !trendCanvas.dataset.hoverBound) {
+    trendCanvas.dataset.hoverBound = "1";
+    trendCanvas.addEventListener("mousemove", (e) => {
+      const tip = $("valTrendTooltip");
+      if (!tip || !activeValSuite || !valTrendHitPoints.length) return;
+      const rect = trendCanvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const stepX = valTrendHitPoints.length > 1 ? Math.abs(valTrendHitPoints[1].px - valTrendHitPoints[0].px) : rect.width;
+      const maxDx = Math.max(18, stepX * 0.52);
+      let bestIdx = -1;
+      let bestDx = maxDx;
+      valTrendHitPoints.forEach((pt, idx) => {
+        const dx = Math.abs(pt.px - mx);
+        if (dx < bestDx) { bestDx = dx; bestIdx = idx; }
+      });
+      if (bestIdx !== valTrendHoveredIdx) {
+        valTrendHoveredIdx = bestIdx;
+        drawValTrendChart(activeValSuite);
+      }
+      if (bestIdx >= 0) {
+        const pt = valTrendHitPoints[bestIdx];
+        const t = pt.t;
+        const med = t.median_place_s ?? t.mean_place_s;
+        tip.textContent = `T${t.trial_num} · Med ${fmtStat(med, "s", 2)} · Mean ${fmtStat(t.mean_place_s, "s", 2)} · Min ${fmtStat(t.min_place_s, "s", 1)} / Max ${fmtStat(t.max_place_s, "s", 1)} · Det ${t.detected} · Ret ${t.retries}`;
+        positionValTooltip(tip, rect, pt.px, Math.min(pt.py, my));
+      } else {
+        tip.classList.add("hidden");
+      }
+    });
+    trendCanvas.addEventListener("mouseleave", () => {
+      $("valTrendTooltip")?.classList.add("hidden");
+      if (valTrendHoveredIdx !== -1 && activeValSuite) {
+        valTrendHoveredIdx = -1;
+        drawValTrendChart(activeValSuite);
+      }
+    });
+  }
+}
+
+function drawValMassChart(suite) {
+  const canvas = $("valMassChart");
+  if (!canvas) return;
+  const samples = ((suite.aggregate || {}).load_cell || {}).all_mass_samples || [];
+  const dpr = window.devicePixelRatio || 1;
+  const rect = (canvas.parentElement || canvas).getBoundingClientRect();
+  const w = Math.max(300, Math.floor(rect.width || 480));
+  const h = Math.max(180, Math.floor(rect.height || 230));
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const c = canvas.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+
+  const pad = { l: 42, r: 14, t: 14, b: 28 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+  const maxG = Math.max(26, ...samples.map((s) => Number(s.mass_g) || 0)) + 2;
+  const yFor = (g) => pad.t + ph * (1 - clamp(g, 0, maxG) / maxG);
+
+  // Bin thresholds (4.75, 8.40, 17.50 g)
+  for (const [g, lbl, col] of [
+    [4.75, "4.75g", "rgba(167,139,250,0.35)"],
+    [8.40, "8.40g", "rgba(79,156,249,0.35)"],
+    [17.50, "17.5g ALUM", "rgba(245,181,68,0.8)"],
+  ]) {
+    const yy = yFor(g);
+    c.strokeStyle = col;
+    c.setLineDash(g === 17.5 ? [5, 4] : [2, 4]);
+    c.beginPath();
+    c.moveTo(pad.l, yy);
+    c.lineTo(w - pad.r, yy);
+    c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = col;
+    c.font = `10px ${THEME.mono}`;
+    c.fillText(lbl, pad.l + 4, yy - 3);
+  }
+
+  // Y ticks
+  c.fillStyle = THEME.tick;
+  c.font = `10px ${THEME.mono}`;
+  for (let g = 0; g <= Math.floor(maxG); g += 5) {
+    const yy = yFor(g);
+    c.fillText(String(g), 8, yy + 3);
+  }
+
+  valMassHitPoints = [];
+  const groups = ["red", "green", "blue"];
+  groups.forEach((colName, gi) => {
+    const cx = pad.l + ((gi + 0.5) / groups.length) * pw;
+    c.fillStyle = THEME.labelStrong;
+    c.textAlign = "center";
+    c.fillText(colName.toUpperCase(), cx, h - 8);
+    const pts = samples.filter((s) => String(s.color).toLowerCase() === colName);
+    pts.forEach((s, pi) => {
+      const jitter = ((pi % 7) - 3) * 7;
+      const px = cx + jitter;
+      const py = yFor(Number(s.mass_g) || 0);
+      const hitIdx = valMassHitPoints.length;
+      valMassHitPoints.push({ px, py, s });
+      const isHov = hitIdx === valMassHoveredIdx;
+      const r = s.mass_class === "aluminum" ? 5 : 3.6;
+      c.fillStyle = COLOR_HEX[colName] || "#e2e8f0";
+      c.beginPath();
+      c.arc(px, py, isHov ? r + 2.2 : r, 0, Math.PI * 2);
+      c.fill();
+      if (isHov || s.mass_class === "aluminum") {
+        c.strokeStyle = isHov ? "#f8fafc" : "#ffffff";
+        c.lineWidth = isHov ? 2.2 : 1.5;
+        c.stroke();
+      }
+    });
+  });
+  c.textAlign = "left";
+}
+
+function drawValTrendChart(suite) {
+  const canvas = $("valTrendChart");
+  if (!canvas) return;
+  const trends = (suite.aggregate || {}).trends || [];
+  const dpr = window.devicePixelRatio || 1;
+  const rect = (canvas.parentElement || canvas).getBoundingClientRect();
+  const w = Math.max(300, Math.floor(rect.width || 480));
+  const h = Math.max(180, Math.floor(rect.height || 230));
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const c = canvas.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+
+  valTrendHitPoints = [];
+  if (!trends.length) return;
+  const pad = { l: 42, r: 16, t: 18, b: 28 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+  const getPrimaryPlace = (t) => (t.median_place_s != null ? t.median_place_s : t.mean_place_s);
+  const maxS = Math.max(5, ...trends.map((t) => Number(t.max_place_s || getPrimaryPlace(t) || 0))) * 1.15;
+  const yFor = (s) => pad.t + ph * (1 - clamp(s, 0, maxS) / maxS);
+  const xFor = (i) => trends.length === 1 ? pad.l + pw / 2 : pad.l + (i / (trends.length - 1)) * pw;
+
+  c.strokeStyle = THEME.gridMajor;
+  c.fillStyle = THEME.tick;
+  c.font = `10px ${THEME.mono}`;
+  for (let i = 0; i <= 4; i++) {
+    const val = (maxS * i) / 4;
+    const yy = yFor(val);
+    c.beginPath();
+    c.moveTo(pad.l, yy);
+    c.lineTo(w - pad.r, yy);
+    c.stroke();
+    c.fillText(`${val.toFixed(1)}s`, 4, yy + 3);
+  }
+
+  // Hover vertical guide behind hovered trial column
+  if (valTrendHoveredIdx >= 0 && valTrendHoveredIdx < trends.length) {
+    const hx = xFor(valTrendHoveredIdx);
+    c.strokeStyle = "rgba(148, 163, 184, 0.28)";
+    c.lineWidth = 1;
+    c.setLineDash([3, 3]);
+    c.beginPath();
+    c.moveTo(hx, pad.t);
+    c.lineTo(hx, h - pad.b);
+    c.stroke();
+    c.setLineDash([]);
+  }
+
+  // Min-max whiskers with horizontal end-caps
+  trends.forEach((t, i) => {
+    if (t.min_place_s == null || t.max_place_s == null) return;
+    const isHov = i === valTrendHoveredIdx;
+    const xx = xFor(i);
+    const yMin = yFor(t.min_place_s);
+    const yMax = yFor(t.max_place_s);
+    c.strokeStyle = isHov ? "rgba(96, 165, 250, 0.95)" : "rgba(79, 156, 249, 0.55)";
+    c.lineWidth = isHov ? 2.5 : 2;
+    c.beginPath();
+    c.moveTo(xx, yMin);
+    c.lineTo(xx, yMax);
+    c.moveTo(xx - 6, yMin);
+    c.lineTo(xx + 6, yMin);
+    c.moveTo(xx - 6, yMax);
+    c.lineTo(xx + 6, yMax);
+    c.stroke();
+  });
+
+  c.strokeStyle = THEME.cam;
+  c.lineWidth = 2;
+  c.beginPath();
+  let started = false;
+  trends.forEach((t, i) => {
+    const pv = getPrimaryPlace(t);
+    if (pv == null) return;
+    const xx = xFor(i);
+    const yy = yFor(pv);
+    if (!started) { c.moveTo(xx, yy); started = true; } else c.lineTo(xx, yy);
+  });
+  c.stroke();
+
+  c.textAlign = "center";
+  trends.forEach((t, i) => {
+    const xx = xFor(i);
+    const pv = getPrimaryPlace(t);
+    const isHov = i === valTrendHoveredIdx;
+    c.fillStyle = isHov ? THEME.text : THEME.tick;
+    c.font = isHov ? `bold 10px ${THEME.mono}` : `10px ${THEME.mono}`;
+    c.fillText(`T${t.trial_num}`, xx, h - 8);
+    if (pv != null) {
+      const yy = yFor(pv);
+      valTrendHitPoints.push({ px: xx, py: yy, t });
+      c.fillStyle = t.perfect ? THEME.ee : THEME.origin;
+      c.beginPath();
+      c.arc(xx, yy, isHov ? 6.5 : 4.8, 0, Math.PI * 2);
+      c.fill();
+      if (isHov) {
+        c.strokeStyle = "#ffffff";
+        c.lineWidth = 2;
+        c.stroke();
+      }
+    }
+  });
+  c.textAlign = "left";
+}
+
+function selectValHeatmapLayer(layer) {
+  activeValHeatmapLayer = layer;
+  document.querySelectorAll("#valHeatmapLayerBar .seg").forEach((b) => b.classList.toggle("active", b.dataset.layer === layer));
+  renderValHeatmap();
+}
+
+function renderValHeatmap() {
+  const canvas = $("valHeatmapCanvas");
+  if (!canvas || !activeValSuite || !activeValSuite.aggregate) return;
+  const hmap = activeValSuite.aggregate.heatmaps || {};
+  const layerData = (hmap.layers || {})[activeValHeatmapLayer] || { events: [] };
+  const events = layerData.events || [];
+  setText("valHeatmapCountPill", `${events.length} events`);
+
+  const listEl = $("valHeatmapEventsList");
+  if (listEl) {
+    listEl.innerHTML = events.length === 0
+      ? "<span class='muted'>No events recorded in this layer.</span>"
+      : events.slice(0, 120).map((ev) => `
+          <div class="val-event-item ${ev.category === "coverage" ? "" : "is-err"}">
+            <div><b>${ev.label || ev.subcategory}</b></div>
+            <div class="muted">(${Number(ev.x_mm).toFixed(1)}, ${Number(ev.y_mm).toFixed(1)}) mm · val=${ev.value}</div>
+          </div>
+        `).join("");
+  }
+
+  const wMm = Number(hmap.workspace_x_mm || PLATE_W_X);
+  const hMm = Number(hmap.workspace_y_mm || PLATE_H_Y);
+  const dpr = window.devicePixelRatio || 1;
+  const wrapW = Math.max(360, Math.floor((canvas.parentElement?.clientWidth || 640) - 16));
+  const wPx = wrapW;
+  const hPx = Math.round((wrapW * hMm) / wMm);
+  canvas.width = wPx * dpr;
+  canvas.height = hPx * dpr;
+  canvas.style.height = `${hPx}px`;
+  const c = canvas.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, wPx, hPx);
+
+  const sx = wPx / wMm;
+  const toX = (x) => x * sx;
+  const toY = (y) => (hMm - y) * sx;
+
+  // Base course background
+  c.fillStyle = "#101620";
+  c.fillRect(0, 0, wPx, hPx);
+
+  // Course border
+  c.strokeStyle = THEME.courseStroke;
+  c.lineWidth = 1.5;
+  c.strokeRect(toX(COURSE_ORIGIN_X), toY(COURSE_ORIGIN_Y + COURSE_WID_Y), COURSE_LEN_X * sx, COURSE_WID_Y * sx);
+
+  // Pedestal & stack zones
+  const halfAl = ALUM_PLATFORM_SIZE / 2;
+  c.strokeStyle = "rgba(148,163,184,0.45)";
+  c.strokeRect(toX(DROPOFF_X - halfAl), toY(DROPOFF_Y + halfAl), ALUM_PLATFORM_SIZE * sx, ALUM_PLATFORM_SIZE * sx);
+  for (const z of STACK_ZONES) {
+    c.strokeStyle = COLOR_HEX[z.color] || "#94a3b8";
+    c.strokeRect(toX(z.x - 10), toY(z.y + 10), 20 * sx, 20 * sx);
+  }
+  for (const f of CORNER_FIDUCIALS) {
+    c.fillStyle = "rgba(217,223,232,0.28)";
+    c.fillRect(toX(f.x - 7.5), toY(f.y + 7.5), 15 * sx, 15 * sx);
+  }
+
+  // Smooth Gaussian radial density field
+  if (events.length > 0) {
+    const gw = 142;
+    const gh = 84;
+    const density = new Float32Array(gw * gh);
+    const sigmaMm = 18.0;
+    const inv2s2 = 1.0 / (2.0 * sigmaMm * sigmaMm);
+    let maxD = 0.0;
+    for (let gy = 0; gy < gh; gy++) {
+      const py = ((gh - 0.5 - gy) / gh) * hMm;
+      for (let gx = 0; gx < gw; gx++) {
+        const px = ((gx + 0.5) / gw) * wMm;
+        let sum = 0.0;
+        for (const ev of events) {
+          const dx = px - Number(ev.x_mm || 0);
+          const dy = py - Number(ev.y_mm || 0);
+          const d2 = dx * dx + dy * dy;
+          if (d2 < 3600) sum += Number(ev.value || 1.0) * Math.exp(-d2 * inv2s2);
+        }
+        density[gy * gw + gx] = sum;
+        if (sum > maxD) maxD = sum;
+      }
+    }
+    if (maxD > 1e-6) {
+      const off = document.createElement("canvas");
+      off.width = gw;
+      off.height = gh;
+      const oc = off.getContext("2d");
+      const imgData = oc.createImageData(gw, gh);
+      const isCov = activeValHeatmapLayer === "coverage";
+      for (let i = 0; i < gw * gh; i++) {
+        const t = clamp(density[i] / maxD, 0, 1);
+        if (t < 0.03) continue;
+        let r, g, b;
+        if (isCov) {
+          r = Math.round(30 + 60 * t);
+          g = Math.round(140 + 100 * t);
+          b = Math.round(255 - 80 * t);
+        } else {
+          r = Math.round(t < 0.5 ? 255 * (t * 2) : 255);
+          g = Math.round(t < 0.5 ? 180 * (t * 2) : 220 * (1 - (t - 0.5) * 2));
+          b = Math.round(t < 0.35 ? 120 * (1 - t / 0.35) : 30);
+        }
+        imgData.data[i * 4] = r;
+        imgData.data[i * 4 + 1] = g;
+        imgData.data[i * 4 + 2] = b;
+        imgData.data[i * 4 + 3] = Math.round(20 + 185 * Math.pow(t, 0.75));
+      }
+      oc.putImageData(imgData, 0, 0);
+      c.drawImage(off, 0, 0, wPx, hPx);
+    }
+  }
+
+  // Individual scatter markers + hover targets
+  activeValHeatmapPoints = [];
+  for (const ev of events) {
+    const px = toX(Number(ev.x_mm || 0));
+    const py = toY(Number(ev.y_mm || 0));
+    activeValHeatmapPoints.push({ px, py, ev });
+    c.fillStyle = ev.category === "coverage" ? "#93c5fd" : "#ffffff";
+    c.strokeStyle = "#0b0e13";
+    c.lineWidth = 1.2;
+    c.beginPath();
+    c.arc(px, py, ev.category === "coverage" ? 3 : 4.2, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+  }
+}
+
+const valHeatmapCanvasEl = $("valHeatmapCanvas");
+if (valHeatmapCanvasEl) {
+  valHeatmapCanvasEl.addEventListener("mousemove", (e) => {
+    const tip = $("valHeatmapTooltip");
+    if (!tip || !activeValHeatmapPoints.length) return;
+    const rect = valHeatmapCanvasEl.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    let best = null;
+    let bestD = 14;
+    for (const pt of activeValHeatmapPoints) {
+      const d = Math.hypot(pt.px - mx, pt.py - my);
+      if (d < bestD) { bestD = d; best = pt; }
+    }
+    if (best) {
+      tip.textContent = best.ev.label || `${best.ev.subcategory} (${best.ev.x_mm}, ${best.ev.y_mm})`;
+      positionValTooltip(tip, rect, mx, my);
+    } else {
+      tip.classList.add("hidden");
+    }
+  });
+  valHeatmapCanvasEl.addEventListener("mouseleave", () => {
+    $("valHeatmapTooltip")?.classList.add("hidden");
+  });
+}
+
+function renderValTrialPills(suite) {
+  const wrap = $("valTrialPills");
+  if (!wrap) return;
+  const idx = suite.trials_index || [];
+  wrap.innerHTML = idx.map((t) => {
+    const rev = t.human_review || {};
+    const revTag = rev.verified ? (rev.verdict === "discrepancy_found" ? " !" : " ★") : "";
+    return `
+      <button class="recent-report-pill ${activeValTrial && activeValTrial.trial_num === t.trial_num ? "active" : ""}" onclick="loadValTrial(${t.trial_num})">
+        <span class="${t.perfect ? "ok" : ""}">${t.perfect ? "✓" : "•"}</span>
+        Trial ${t.trial_num}${revTag}
+        <span class="muted">${t.detected} det · ${t.leftovers} rem</span>
+      </button>`;
+  }).join("");
+}
+
+async function loadValTrial(trialNum) {
+  if (!activeValSuite) return;
+  try {
+    const res = await fetch(`${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(activeValSuite.suite_id)}/trials/${trialNum}`);
+    if (!res.ok) return;
+    activeValTrial = await res.json();
+    renderValTrialPills(activeValSuite);
+    updateValTrialImages();
+    renderValTrialDetails(activeValTrial);
+  } catch (err) {
+    console.debug("loadValTrial error:", err);
+  }
+}
+
+function setValImgCompareMode(mode) {
+  valImgCompareMode = mode;
+  $("valCmpSideBtn")?.classList.toggle("active", mode === "side");
+  $("valCmpSliderBtn")?.classList.toggle("active", mode === "slider");
+  $("valSideBySideWrap")?.classList.toggle("hidden", mode !== "side");
+  $("valSliderWrap")?.classList.toggle("hidden", mode !== "slider");
+  if (mode === "slider") onValSwipeSlider($("valSwipeRange")?.value || 50);
+}
+
+function setValImgOverlayMode(mode) {
+  valImgOverlayMode = mode;
+  $("valOvlAnnBtn")?.classList.toggle("active", mode === "annotated");
+  $("valOvlRawBtn")?.classList.toggle("active", mode === "raw");
+  updateValTrialImages();
+}
+
+function onValSwipeSlider(val) {
+  const pct = clamp(Number(val) || 50, 0, 100);
+  const clip = $("valSwipeBeforeClip");
+  const div = $("valSwipeDivider");
+  const stage = $("valSwipeStage");
+  const bImg = $("valSwipeBeforeImg");
+  if (clip) clip.style.width = `${pct}%`;
+  if (div) div.style.left = `${pct}%`;
+  if (stage && bImg && stage.clientWidth > 0) {
+    bImg.style.width = `${stage.clientWidth}px`;
+  }
+}
+
+function updateValTrialImages() {
+  if (!activeValSuite || !activeValTrial) return;
+  const base = `${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(activeValSuite.suite_id)}/trials/${activeValTrial.trial_num}/image`;
+  const suf = valImgOverlayMode === "raw" ? "raw" : "annotated";
+  const bUrl = `${base}/before_${suf}?t=${Date.now()}`;
+  const aUrl = `${base}/after_${suf}?t=${Date.now()}`;
+  if ($("valBeforeImg")) $("valBeforeImg").src = bUrl;
+  if ($("valAfterImg")) $("valAfterImg").src = aUrl;
+  if ($("valSwipeBeforeImg")) $("valSwipeBeforeImg").src = bUrl;
+  if ($("valSwipeAfterImg")) $("valSwipeAfterImg").src = aUrl;
+}
+
+function renderValTrialDetails(trial) {
+  const rev = trial.human_review || {};
+  if ($("valReviewVerdict")) $("valReviewVerdict").value = rev.verdict || "unreviewed";
+  if ($("valReviewNotes")) $("valReviewNotes").value = rev.notes || "";
+  const badge = $("valReviewSavedBadge");
+  if (badge) {
+    const v = rev.verdict || "unreviewed";
+    badge.textContent = v === "confirmed_accurate" ? "Verified Accurate" : v === "discrepancy_found" ? "Discrepancy Flagged" : "Unreviewed";
+    badge.className = `pill ${v === "confirmed_accurate" ? "pill-success" : v === "discrepancy_found" ? "pill-danger" : "pill-dim"}`;
+  }
+
+  const body = $("valTrialDetailsBody");
+  if (!body) return;
+  const ev = trial.evaluation || {};
+  const picks = trial.pick_actions || [];
+  const rec = trial.recovery_actions || [];
+  const gtMatch = ev.gt_matching;
+  const leftovers = (trial.final_scan || {}).leftover_blocks || [];
+  const desortPlaced = (trial.desort || {}).placed_blocks || [];
+
+  body.innerHTML = `
+    <div class="report-section">
+      <h4>Trial ${trial.trial_num} Summary</h4>
+      <div class="report-grid-kv">
+        <div><span class="kv-label">Cataloged / Expected</span><span class="kv-val">${ev.cataloged_count || 0} / ${ev.expected_total || 10}</span></div>
+        <div><span class="kv-label">Final Scan Leftovers</span><span class="kv-val" style="color:${leftovers.length === 0 ? "var(--success)" : "var(--danger)"}">${leftovers.length}</span></div>
+        <div><span class="kv-label">Aluminum Correct</span><span class="kv-val" style="color:${(ev.load_cell || {}).al_correct ? "var(--success)" : "var(--danger)"}">${(ev.load_cell || {}).al_correct ? "YES" : "NO"} (TP=${(ev.load_cell || {}).tp || 0}, FP=${(ev.load_cell || {}).fp || 0}, FN=${(ev.load_cell || {}).fn || 0})</span></div>
+        <div><span class="kv-label">Median / Min / Max Place</span><span class="kv-val">${fmtStat((ev.timing || {}).placement_s?.median ?? (ev.timing || {}).placement_s?.mean, "s")} / ${fmtStat((ev.timing || {}).placement_s?.min, "s")} / ${fmtStat((ev.timing || {}).placement_s?.max, "s")}</span></div>
+      </div>
+    </div>
+
+    ${gtMatch ? `
+    <div class="report-section">
+      <h4>De-Sort Ground Truth vs. CV Detections (${gtMatch.matches.length} matched, ${gtMatch.missed_gt.length} missed, ${gtMatch.false_positives.length} FP)</h4>
+      <table class="modal-table">
+        <thead><tr><th>Det #</th><th>GT Color</th><th>CV Color</th><th>GT (X, Y)</th><th>CV (X, Y)</th><th>Pos Err</th><th>Angle Err</th></tr></thead>
+        <tbody>
+          ${gtMatch.matches.map((m) => `
+            <tr>
+              <td>#${m.det_id}</td>
+              <td>${(m.gt_color || "—").toUpperCase()}</td>
+              <td>${m.det_color.toUpperCase()}</td>
+              <td>(${m.gt_x_mm.toFixed(1)}, ${m.gt_y_mm.toFixed(1)})</td>
+              <td>(${m.det_x_mm.toFixed(1)}, ${m.det_y_mm.toFixed(1)})</td>
+              <td>${m.pos_err_mm.toFixed(2)} mm</td>
+              <td>${m.angle_err_deg.toFixed(1)}°</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>` : ""}
+
+    <div class="report-section">
+      <h4>Pick, Weighing &amp; Placement Actions (${picks.length}${rec.length ? ` + ${rec.length} recovery` : ""})</h4>
+      <table class="modal-table">
+        <thead><tr><th>Block</th><th>Fine Err</th><th>Mass</th><th>Class</th><th>Total Time</th><th>Align / Pick / Weigh / Stack</th><th>Retries (P/D)</th><th>Zone / Status</th></tr></thead>
+        <tbody>
+          ${[...picks.map((p) => ({ ...p, _ph: "" })), ...rec.map((p) => ({ ...p, _ph: " [REC]" }))].map((p) => `
+            <tr>
+              <td>#${p.block_id} ${String(p.color || "").toUpperCase()}${p._ph}</td>
+              <td>${p.fine_residual_err_mm != null ? p.fine_residual_err_mm.toFixed(2) + " mm" : "—"}</td>
+              <td>${p.measured_mass_g != null ? p.measured_mass_g.toFixed(2) + " g" : "—"}</td>
+              <td><span class="pill pill-${(p.mass_class || "").toLowerCase()}">${p.mass_class || "—"}</span></td>
+              <td>${fmtStat(p.duration_s, "s")}</td>
+              <td>${fmtStat(p.fine_align_s, "s", 1)} / ${fmtStat(p.pick_tare_s, "s", 1)} / ${fmtStat(p.weigh_s, "s", 1)} / ${fmtStat(p.stack_s, "s", 1)}</td>
+              <td>${p.pick_retries || 0} / ${p.drop_retries || 0}</td>
+              <td>${p.status} (${p.stack_zone || ""})</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    ${desortPlaced.length ? `
+    <div class="report-section">
+      <h4>Post-Trial De-Sort Random Placements (${desortPlaced.length} cubes)</h4>
+      <table class="modal-table">
+        <thead><tr><th>From Stack</th><th>Color</th><th>Mass</th><th>New Course (X, Y) mm</th><th>Angle</th></tr></thead>
+        <tbody>
+          ${desortPlaced.map((d) => `
+            <tr>
+              <td>${String(d.source_zone || "").toUpperCase()} [${d.source_layer}]</td>
+              <td>${String(d.color || "").toUpperCase()}</td>
+              <td>${d.mass_g != null ? Number(d.mass_g).toFixed(2) + " g" : "—"}</td>
+              <td>(${Number(d.x_mm).toFixed(1)}, ${Number(d.y_mm).toFixed(1)})</td>
+              <td>${Number(d.angle_deg).toFixed(1)}°</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>` : ""}
+  `;
+}
+
+async function saveValTrialReview() {
+  if (!activeValSuite || !activeValTrial) return;
+  const verdict = $("valReviewVerdict")?.value || "unreviewed";
+  const notes = $("valReviewNotes")?.value || "";
+  const verified = verdict !== "unreviewed";
+  try {
+    const res = await fetch(
+      `${getApiBaseUrl()}/api/validation/suites/${encodeURIComponent(activeValSuite.suite_id)}/trials/${activeValTrial.trial_num}/review`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verified, verdict, notes }),
+      }
+    );
+    if (!res.ok) {
+      alert("Failed to save review.");
+      return;
+    }
+    const data = await res.json();
+    activeValTrial.human_review = data.human_review;
+    for (const entry of (activeValSuite.trials_index || [])) {
+      if (entry.trial_num === activeValTrial.trial_num) {
+        entry.human_review = data.human_review;
+      }
+    }
+    renderValTrialPills(activeValSuite);
+    renderValTrialDetails(activeValTrial);
+  } catch (err) {
+    alert(`Review save failed: ${err.message}`);
+  }
+}
+
+// ============================================================================
 //  BOOT
 // ============================================================================
 initManualModeControls();
@@ -3274,4 +4335,5 @@ syncSlidersFromState();
 updateReadoutsFromMotor();
 connectWebSocket();
 fetchRecentReports();
+fetchValidationSuites();
 animate();

@@ -9,14 +9,16 @@ Core 6-Phase Operational State Machine for the HUE-DINI Gantry Robot:
 """
 
 from collections import deque
+from dataclasses import asdict
 import json
 import logging
 import math
 from pathlib import Path
 import queue
+import random
 import threading
 import time
-from typing import Deque, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .config import GantryConfig
 from .gamepad import (
@@ -33,6 +35,13 @@ from .kinematics import BlockRecord, EyeInHandKinematics, WorldCatalogAndPlanner
 from .report_logger import PickActionRecord, RunReportRecorder
 from .serial_bridge import ESP32SerialBridge, GantryPose
 from .telemetry_server import TelemetryServer
+from .validation import (
+    CourseMosaicStitcher,
+    DeSortPlanner,
+    ValidationAnalytics,
+    ValidationConfig,
+    ValidationSuiteStore,
+)
 from .vision import VisionPipeline
 
 logger = logging.getLogger("gantry.fsm")
@@ -57,6 +66,7 @@ class GantryStateMachine:
         self.state = "IDLE"
         self._logs: Deque[str] = deque(maxlen=60)
         self.reports = RunReportRecorder()
+        self.validation_store = ValidationSuiteStore()
 
         self.kinematics = EyeInHandKinematics(
             frame_width=config.frame_width,
@@ -96,9 +106,26 @@ class GantryStateMachine:
             port=ws_port,
             command_callback=self._on_user_command,
             report_recorder=self.reports,
+            validation_store=self.validation_store,
         )
 
         self._start_requested = False
+        self._validation_requested = False
+        self._validation_stop_requested = False
+        self._validation_config: Optional[ValidationConfig] = None
+        self._mock_keep_stacked_visible = False
+        self._last_pick_record: Optional[PickActionRecord] = None
+        self._validation_live: Dict[str, Any] = {
+            "running": False,
+            "suite_id": None,
+            "current_trial": 0,
+            "total_trials": 0,
+            "phase": "IDLE",
+            "stop_requested": False,
+            "started_epoch": None,
+            "last_trial_summary": None,
+            "aggregate_preview": None,
+        }
         self._pause_requested = False
         self._estop_active = False
         self._running = True
@@ -273,6 +300,7 @@ class GantryStateMachine:
             "live_cv_enabled": self._live_cv_enabled,
             "logs": list(self._logs),
             "manual_mode": self._manual_mode_telemetry(),
+            "validation": dict(self._validation_live),
             "vision_frame_b64": self.vision.last_annotated_jpeg_b64,
             "vision_frame_seq": getattr(self.vision, "frame_seq", 0),
         }
@@ -297,6 +325,8 @@ class GantryStateMachine:
     def _activate_emergency_stop(self, reason: str, notify_esp32: bool) -> None:
         self._estop_active = True
         self._start_requested = False
+        self._validation_requested = False
+        self._validation_stop_requested = True
         self._manual_interrupt_requested = False
         self._homed_known = False
         self._held_block_id = None
@@ -363,19 +393,28 @@ class GantryStateMachine:
         if cmd == "RESET":
             self._pause_requested = False
             self._start_requested = False
+            self._validation_requested = False
+            self._validation_stop_requested = True
             self.serial.trigger_emergency_stop()
             self._drain_cmd_queue()
             self._cmd_queue.put((cmd, data))
             return
 
+        if cmd == "STOP_VALIDATION":
+            self._validation_stop_requested = True
+            self._validation_live["stop_requested"] = True
+            self.log_event("Validation stop requested — will stop cleanly after current trial finishes.")
+            self.publish_telemetry()
+            return
+
         if cmd in ("WEIGH_BLOCK", "SAMPLE_MASS", "TARE_SCALE"):
-            if self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING"):
+            if self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING", "FINAL_SCANNING", "RECOVERING", "DESORTING"):
                 self.log_event(f"Ignored manual {cmd} while cycle is active ({self.state}).")
                 self._set_mass_reading(self._current_mass_g, f"Busy ({self.state})")
                 self.publish_telemetry()
                 return
 
-        if cmd in ("WEIGH_BLOCK", "SAMPLE_MASS", "TARE_SCALE", "HOME_ALL", "START_SCAN", "TOGGLE_MANUAL_MODE", "BT_RECONNECT", "BT_PAIR_XBOX"):
+        if cmd in ("WEIGH_BLOCK", "SAMPLE_MASS", "TARE_SCALE", "HOME_ALL", "START_SCAN", "START_VALIDATION", "TOGGLE_MANUAL_MODE", "BT_RECONNECT", "BT_PAIR_XBOX"):
             with self._cmd_queue.mutex:
                 if any(queued_cmd == cmd for queued_cmd, _ in self._cmd_queue.queue):
                     return
@@ -409,6 +448,24 @@ class GantryStateMachine:
                 self._start_requested = True
                 source = "hardware START switch (ESP32)" if data.get("source") == "hardware" else "Tier 1 Dashboard"
                 self.log_event(f"Received START_SCAN trigger from {source}.")
+        elif cmd == "START_VALIDATION":
+            if self.state in ("IDLE", "COMPLETE", "ERROR", "ESTOPPED"):
+                self._estop_active = False
+                self._pause_requested = False
+                self._validation_stop_requested = False
+                self.serial.clear_emergency_stop()
+                self._validation_config = ValidationConfig.from_dict(data.get("config") or data)
+                if self.mock_hardware:
+                    self.vision.reset_validation_course()
+                self.planner.clear()
+                self._validation_requested = True
+                self.log_event(
+                    f"Validation suite queued: {self._validation_config.num_trials} trials "
+                    f"(min spacing {self._validation_config.min_cube_spacing_mm:.1f} mm, "
+                    f"rotations={'ON' if self._validation_config.random_rotations else 'OFF'})."
+                )
+            else:
+                self.log_event(f"Ignored START_VALIDATION while state is {self.state}.")
         elif cmd == "PAUSE":
             self._pause_requested = True
             self.log_event("System PAUSED by user.")
@@ -421,6 +478,8 @@ class GantryStateMachine:
             self._estop_active = False
             self._pause_requested = False
             self._start_requested = False
+            self._validation_requested = False
+            self._validation_stop_requested = True
             self.serial.clear_emergency_stop()
             self.serial.ensure_awake(force=True)
             if self.mock_hardware:
@@ -428,6 +487,8 @@ class GantryStateMachine:
             self.planner.clear()
             self._held_block_id = None
             self._set_mass_reading(None, None)
+            self._validation_live["running"] = False
+            self._validation_live["phase"] = "IDLE"
             self.state = "IDLE"
             self.log_event("System reset to IDLE and motors re-energized.")
         elif cmd == "HOME_ALL":
@@ -606,7 +667,7 @@ class GantryStateMachine:
             source = str(data.get("source", "dashboard"))
             if self.state == "MANUAL":
                 self._exit_manual_mode(source)
-            elif self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING", "PAUSED"):
+            elif self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING", "FINAL_SCANNING", "RECOVERING", "DESORTING", "PAUSED"):
                 self._manual_interrupt_requested = True
                 self._pause_requested = False
                 self.log_event(f"Mode toggle ({source}) requested — handing off active cycle to MANUAL mode...")
@@ -616,7 +677,7 @@ class GantryStateMachine:
             target = str(data.get("mode", "")).upper().strip()
             source = str(data.get("source", "dashboard"))
             if target == "MANUAL" and self.state != "MANUAL":
-                if self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING", "PAUSED"):
+                if self.state in ("CALIBRATING", "SCANNING", "PLANNING", "PICKING", "WEIGHING", "STACKING", "FINAL_SCANNING", "RECOVERING", "DESORTING", "PAUSED"):
                     self._manual_interrupt_requested = True
                     self._pause_requested = False
                     self.log_event(f"Mode switch to MANUAL ({source}) requested — handing off active cycle...")
@@ -692,6 +753,7 @@ class GantryStateMachine:
             can_stream = (
                 self._live_stream_enabled
                 and not self._start_requested
+                and not self._validation_requested
                 and self.telemetry.client_count > 0
                 and self._cmd_queue.empty()
                 and self.state in ("IDLE", "PAUSED", "COMPLETE", "ERROR", "ESTOPPED")
@@ -732,8 +794,42 @@ class GantryStateMachine:
     # ------------------------------------------------------------------
     def _MainLoop(self) -> None:
         while self._running:
-            if not self._start_requested or self._estop_active:
+            if (not self._start_requested and not self._validation_requested) or self._estop_active:
                 time.sleep(0.1)
+                continue
+
+            if self._validation_requested:
+                self._validation_requested = False
+                self._manual_interrupt_requested = False
+                try:
+                    self._run_validation_suite()
+                    self.publish_telemetry()
+                except _ManualModeInterrupt:
+                    self._manual_interrupt_requested = False
+                    self._validation_live["running"] = False
+                    self._validation_live["phase"] = "INTERRUPTED"
+                    self.reports.finish_run(status="SWITCHED_TO_MANUAL")
+                    self._enter_manual_mode(source="validation_interrupt")
+                except Exception as exc:
+                    try:
+                        if not self.serial.pose.grip_closed:
+                            self.serial.set_gripper(closed=True)
+                    except Exception:
+                        pass
+                    self._validation_live["running"] = False
+                    self._validation_live["phase"] = "ERROR"
+                    exc_str = str(exc)
+                    if not self._estop_active:
+                        self.state = "ERROR"
+                        self.reports.finish_run(status="ERROR", error=exc_str)
+                        if "CRASH_DETECTED" in exc_str or "STALL" in exc_str:
+                            self.kinematics.calibrated = False
+                            self.log_event(f"Validation CRASH / STALL DETECTED: {exc_str}")
+                        else:
+                            self.log_event(f"Validation suite aborted: {exc}")
+                    else:
+                        self.reports.finish_run(status="ESTOPPED", error="EMERGENCY_STOP_TRIGGERED")
+                    self.publish_telemetry()
                 continue
 
             self._start_requested = False
@@ -798,10 +894,8 @@ class GantryStateMachine:
         self.log_event(f"Notice: {context_label} auto-tare failed after {attempts} attempts ({last_exc}).")
         return False
 
-    def _run_full_cycle(self) -> None:
-        # ==============================================================
-        # PHASE 2: Homing & 4-ArUco Ground-Truth Calibration (CALIBRATING)
-        # ==============================================================
+    def _run_calibration_phase(self) -> Dict[str, Any]:
+        """PHASE 2: StallGuard4 homing + Eye-in-Hand 4-ArUco ground-truth calibration."""
         self.state = "CALIBRATING"
         self._held_block_id = None
         self.log_event("Phase 2 [CALIBRATING]: Homing Z, X, Y axes via TMC2209 StallGuard4...")
@@ -858,7 +952,7 @@ class GantryStateMachine:
 
         step_x = self.config.calibration_step_x_mm
         step_y = self.config.calibration_step_y_mm
-        self.serial.move_to(x_mm=fx + step_x, y_mm=fy + step_y, z_mm=z_scan)
+        self.serial.move_to(x_mm=fx + step_x, y_mm=fy + step_y, z_mm=z_scan, angle_deg=0.0)
         self._check_pause_or_abort()
 
         frame_b = self.vision.capture_stationary_frame(
@@ -995,18 +1089,51 @@ class GantryStateMachine:
                 calibration_mode="nominal_fallback",
             )
 
-        # ==============================================================
-        # PHASE 3: Global Course Scan (SCANNING)
-        # ==============================================================
+        return {
+            "calibrated": self.kinematics.calibrated,
+            "origin_calibrated": self.kinematics.origin_calibrated,
+            "calibration_mode": self.kinematics.calibration_mode,
+            "markers_detected": list(self.kinematics.markers_detected),
+            "cam_origin_x_mm": round(self.kinematics.cam_origin_x_mm, 2),
+            "cam_origin_y_mm": round(self.kinematics.cam_origin_y_mm, 2),
+            "offset_x_mm": round(self.kinematics.offset_x_mm, 2),
+            "offset_y_mm": round(self.kinematics.offset_y_mm, 2),
+            "cam_skew_deg": round(self.kinematics.cam_skew_deg, 2),
+            "cam_motor_skew_deg": round(self.kinematics.cam_motor_skew_deg, 2),
+            "plate_yaw_deg": round(self.kinematics.plate_yaw_deg, 3),
+            "plate_scale_x": round(self.kinematics.plate_scale_x, 4),
+            "plate_scale_y": round(self.kinematics.plate_scale_y, 4),
+            "residual_rms_mm": self.kinematics.residual_rms_mm,
+            "residual_max_mm": self.kinematics.residual_max_mm,
+            "corner_residuals_mm": {str(k): v for k, v in self.kinematics.corner_residuals_mm.items()},
+            "kx_mm_per_px": round(self.kinematics.kx_mm_per_px, 4),
+            "ky_mm_per_px": round(self.kinematics.ky_mm_per_px, 4),
+        }
+
+    def _run_initial_scan_phase(
+        self,
+        stitcher: Optional[CourseMosaicStitcher] = None,
+    ) -> List[Dict[str, Any]]:
+        """PHASE 3: Multi-point stop-and-capture global course scan."""
         self.state = "SCANNING"
+        z_scan = self.config.z_scan_mm
+        if self.serial.pose.z_mm > z_scan + 0.5 or abs(self.serial.pose.angle_deg) > 0.5:
+            self.serial.move_to(
+                z_mm=z_scan,
+                angle_deg=0.0,
+                feedrate_mm_s=self.config.feedrate_z_mm_s,
+            )
         self.log_event(
             f"Phase 3 [SCANNING]: Stepping through {len(self.config.scan_grid_points_mm)}-point grid..."
         )
+        waypoints_out: List[Dict[str, Any]] = []
         for idx, (gx, gy) in enumerate(self.config.scan_grid_points_mm, start=1):
             self._check_pause_or_abort()
-            self.serial.move_to(x_mm=gx, y_mm=gy, z_mm=z_scan)
+            self.serial.move_to(x_mm=gx, y_mm=gy, z_mm=z_scan, angle_deg=0.0)
             # Stop-and-Capture Rule: gantry is completely stationary after move_to returns OK
             frame = self.vision.capture_stationary_frame(gx, gy, z_scan)
+            if stitcher is not None:
+                stitcher.add_tile(frame, gx, gy, z_scan)
             detections = self.vision.detect_blocks_hsv(frame)
 
             det_records = []
@@ -1053,6 +1180,14 @@ class GantryStateMachine:
                 raw_detections=det_records,
                 blocks_count=len(self.planner.blocks),
             )
+            waypoints_out.append({
+                "waypoint_index": idx,
+                "motor_x_mm": round(gx, 1),
+                "motor_y_mm": round(gy, 1),
+                "motor_z_mm": round(z_scan, 1),
+                "raw_detections": det_records,
+                "unique_blocks_count": len(self.planner.blocks),
+            })
 
             self.log_event(
                 f"Scan waypoint {idx}/{len(self.config.scan_grid_points_mm)} ({gx:.0f}, {gy:.0f} mm): "
@@ -1061,10 +1196,15 @@ class GantryStateMachine:
 
         # Save snapshot of cataloged blocks
         self.reports.record_cataloged_blocks([b.to_dict() for b in self.planner.blocks])
+        return waypoints_out
 
-        # ==============================================================
-        # PHASE 4: Path & Sequence Optimization (PLANNING)
-        # ==============================================================
+    def _run_sort_loop(
+        self,
+        continue_on_pick_error: bool = False,
+        stack_layers: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        pick_records_out: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[int, List[Tuple[float, float]]]:
+        """PHASE 4, 5 & 6: CAD-safe sequence planning + Pick/Align/Weigh/Stack loop."""
         self.state = "PLANNING"
         self._check_pause_or_abort()
         plan_kwargs = dict(
@@ -1073,6 +1213,9 @@ class GantryStateMachine:
             course_elevation_mm=self.config.course_elevation_mm,
             aluminum_platform_size_mm=self.config.aluminum_platform_size_mm,
             z_hover_mm=self.config.z_hover_mm,
+            plate_yaw_deg=self.kinematics.plate_yaw_deg,
+            servo_zero_offset_deg=self.config.servo_zero_offset_deg,
+            servo_max_logical_deg=self.config.servo_max_logical_deg,
         )
         cur_ee_x, cur_ee_y = self.kinematics.gripper_motor_to_plate(
             self.serial.pose.x_mm, self.serial.pose.y_mm
@@ -1088,10 +1231,11 @@ class GantryStateMachine:
             f"Phase 4 [PLANNING]: Precomputed CAD-safe shortest-path order for {total_blocks} blocks: {seq_preview}"
         )
 
-        # ==============================================================
-        # PHASE 5 & 6: Pick, Align, Weigh (PICKING / WEIGHING) & Sort/Stack (STACKING)
-        # ==============================================================
         pair_stage_counts = {}
+        waiting_on_blocker: Dict[int, int] = {}
+        direct_stack_ids: Set[int] = set()
+        failed_obstacles: List[Tuple[float, float]] = []
+        no_progress_stages = 0
         cycles_done = 0
         max_cycles = max(8, total_blocks * 6)
 
@@ -1102,30 +1246,161 @@ class GantryStateMachine:
                 raise RuntimeError("Exceeded max pick/staging cycles; aborting to prevent infinite loop.")
 
             block = pick_queue.pop(0)
-            staged_blocker_id = self._execute_pick_weigh_and_stack(block)
-            if staged_blocker_id is not None:
-                pair = (block.id, staged_blocker_id)
-                pair_stage_counts[pair] = pair_stage_counts.get(pair, 0) + 1
-                if pair_stage_counts[pair] > 3:
-                    raise RuntimeError(
-                        f"Repeated staging loop between Block #{block.id} and blocker Block #{staged_blocker_id}."
-                    )
-                pick_queue = self.planner.compute_pick_sequence(
-                    block.x_mm,
-                    block.y_mm,
-                    priority_block_id=staged_blocker_id,
-                    deferred_block_ids={block.id},
-                    **plan_kwargs,
+            was_zone_blocker = any(
+                math.hypot(block.x_mm - zx, block.y_mm - zy) <= 26.0
+                for zx, zy, _zz in self.config.stack_zones_mm.values()
+            )
+            was_shadowed = not self.planner.is_pose_boom_safe(
+                block.x_mm,
+                block.y_mm,
+                self.config.surface_pick_z_down_mm(block.x_mm, block.y_mm),
+                self.config.stack_zones_mm,
+                ee_angle_deg=0.0,
+            )
+
+            try:
+                staged_blocker_id = self._execute_pick_weigh_and_stack(
+                    block,
+                    can_stage=(block.id not in direct_stack_ids),
+                    stack_layers=stack_layers,
                 )
-            else:
+            except Exception as exc:
+                if pick_records_out is not None and self._last_pick_record is not None:
+                    pick_records_out.append(asdict(self._last_pick_record))
+                exc_str = str(exc)
+                if (
+                    not continue_on_pick_error
+                    or isinstance(exc, _ManualModeInterrupt)
+                    or self._estop_active
+                    or not self._running
+                    or "EMERGENCY_STOP" in exc_str
+                    or "CRASH_DETECTED" in exc_str
+                    or "STALL" in exc_str
+                ):
+                    raise
+                self.log_event(
+                    f"Validation [PICK ERROR]: Skipping Block #{block.id} ({block.color.upper()}) after error: {exc}"
+                )
+                block.status = "FAILED"
+                self._held_block_id = None
+                failed_obstacles.append((round(block.x_mm, 2), round(block.y_mm, 2)))
+                try:
+                    safe_z = self._safe_transit_z_down()
+                    if self.serial.pose.z_mm > safe_z + 0.2:
+                        self.serial.move_to(z_mm=safe_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                    if not self.serial.pose.grip_closed:
+                        self.serial.set_gripper(closed=True)
+                except Exception:
+                    pass
                 cur_ee_x, cur_ee_y = self.kinematics.gripper_motor_to_plate(
                     self.serial.pose.x_mm, self.serial.pose.y_mm
                 )
                 pick_queue = self.planner.compute_pick_sequence(
                     cur_ee_x,
                     cur_ee_y,
+                    deferred_block_ids=set(waiting_on_blocker.keys()),
                     **plan_kwargs,
                 )
+                continue
+
+            if pick_records_out is not None and self._last_pick_record is not None:
+                pick_records_out.append(asdict(self._last_pick_record))
+
+            waiting_on_blocker = {
+                bid: blkid for bid, blkid in waiting_on_blocker.items() if blkid != block.id
+            }
+            if staged_blocker_id is not None:
+                waiting_on_blocker[block.id] = staged_blocker_id
+                pair = (block.id, staged_blocker_id)
+                pair_stage_counts[pair] = pair_stage_counts.get(pair, 0) + 1
+                if pair_stage_counts[pair] > 2:
+                    raise RuntimeError(
+                        f"Repeated staging loop between Block #{block.id} and blocker Block #{staged_blocker_id}."
+                    )
+                now_shadowed = not self.planner.is_pose_boom_safe(
+                    block.x_mm,
+                    block.y_mm,
+                    self.config.surface_pick_z_down_mm(block.x_mm, block.y_mm),
+                    self.config.stack_zones_mm,
+                    ee_angle_deg=0.0,
+                )
+                made_progress = (
+                    (was_zone_blocker and not any(
+                        math.hypot(block.x_mm - zx, block.y_mm - zy) <= 26.0
+                        for zx, zy, _zz in self.config.stack_zones_mm.values()
+                    ))
+                    or (was_shadowed and not now_shadowed)
+                )
+                if made_progress:
+                    no_progress_stages = 0
+                else:
+                    no_progress_stages += 1
+                    remaining_cnt = sum(
+                        1 for b in self.planner.blocks if b.status in ("DETECTED", "QUEUED")
+                    )
+                    if no_progress_stages > max(4, remaining_cnt + 2):
+                        raise RuntimeError(
+                            f"Staging made no progress after {no_progress_stages} cycles (last Block #{block.id} waiting on #{staged_blocker_id})."
+                        )
+                pick_queue = self.planner.compute_pick_sequence(
+                    block.x_mm,
+                    block.y_mm,
+                    priority_block_id=staged_blocker_id,
+                    deferred_block_ids=set(waiting_on_blocker.keys()),
+                    **plan_kwargs,
+                )
+                if pick_queue and pick_queue[0].id == block.id:
+                    dest_zone = self.planner._effective_dest_zone(
+                        block,
+                        self.config.stack_zones_mm,
+                        "aluminum" if "aluminum" in self.config.stack_zones_mm else next(iter(self.config.stack_zones_mm)),
+                    )
+                    dzx, dzy, _dzz = self.config.stack_zones_mm[dest_zone]
+                    phys_blocker = self.planner.find_zone_obstruction(
+                        dzx, dzy, exclude_block_id=block.id
+                    )
+                    if phys_blocker is None:
+                        direct_stack_ids.add(block.id)
+                        waiting_on_blocker.pop(block.id, None)
+                        self.log_event(
+                            f"Warning [PLANNING]: Blocker #{staged_blocker_id} could not be scheduled ahead of "
+                            f"Block #{block.id}; allowing direct stack into {dest_zone.upper()}."
+                        )
+                    elif continue_on_pick_error:
+                        block.status = "FAILED"
+                        failed_obstacles.append((round(block.x_mm, 2), round(block.y_mm, 2)))
+                        waiting_on_blocker.pop(block.id, None)
+                        self.log_event(
+                            f"Validation [PLANNING]: Skipping Block #{block.id} (zone {dest_zone.upper()} physically blocked by #{phys_blocker.id})."
+                        )
+                        cur_ee_x, cur_ee_y = self.kinematics.gripper_motor_to_plate(
+                            self.serial.pose.x_mm, self.serial.pose.y_mm
+                        )
+                        pick_queue = self.planner.compute_pick_sequence(
+                            cur_ee_x,
+                            cur_ee_y,
+                            deferred_block_ids=set(waiting_on_blocker.keys()),
+                            **plan_kwargs,
+                        )
+            else:
+                waiting_on_blocker.pop(block.id, None)
+                no_progress_stages = 0
+                cur_ee_x, cur_ee_y = self.kinematics.gripper_motor_to_plate(
+                    self.serial.pose.x_mm, self.serial.pose.y_mm
+                )
+                pick_queue = self.planner.compute_pick_sequence(
+                    cur_ee_x,
+                    cur_ee_y,
+                    deferred_block_ids=set(waiting_on_blocker.keys()),
+                    **plan_kwargs,
+                )
+
+        return total_blocks, failed_obstacles
+
+    def _run_full_cycle(self) -> None:
+        self._run_calibration_phase()
+        self._run_initial_scan_phase()
+        total_blocks, _ = self._run_sort_loop()
 
         # Return to home park position: retract Z first to avoid collisions, park clear of Y blanking stop
         self.serial.move_to(z_mm=self.config.z_scan_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
@@ -1204,22 +1479,37 @@ class GantryStateMachine:
         cam_mx, cam_my = self.kinematics.plate_to_camera_motor(block.x_mm, block.y_mm)
         cam_mx = max(0.0, min(self.config.travel_x_mm, cam_mx))
         cam_my = max(0.0, min(self.config.travel_y_mm, cam_my))
-        if self.serial.pose.z_mm > cam_z_mm + 0.1:
-            self.serial.move_to(z_mm=cam_z_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
-        self.serial.move_to(
-            x_mm=cam_mx,
-            y_mm=cam_my,
-            z_mm=cam_z_mm,
-            angle_deg=0.0,
+        already_at_pose = (
+            abs(self.serial.pose.x_mm - cam_mx) <= 0.15
+            and abs(self.serial.pose.y_mm - cam_my) <= 0.15
+            and abs(self.serial.pose.z_mm - cam_z_mm) <= 0.15
+            and abs(self.serial.pose.angle_deg) <= 0.5
         )
+        if not already_at_pose:
+            if self.serial.pose.z_mm > cam_z_mm + 0.1:
+                self.serial.move_to(z_mm=cam_z_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
+            self.serial.move_to(
+                x_mm=cam_mx,
+                y_mm=cam_my,
+                z_mm=cam_z_mm,
+                angle_deg=0.0,
+            )
         self._check_pause_or_abort()
-        if settle and not self.mock_hardware and self.config.scan_settle_s > 0.0:
-            time.sleep(self.config.scan_settle_s)
 
         v_frame = self.vision.capture_stationary_frame(
             self.serial.pose.x_mm, self.serial.pose.y_mm, self.serial.pose.z_mm
         )
-        v_dets = [d for d in self.vision.detect_blocks_hsv(v_frame) if d.color == block.color]
+        target_h = self.config.block_top_height_mm_at(block.x_mm, block.y_mm)
+        height_ratio = self.kinematics._height_ratio(
+            self.serial.pose.z_mm, self.config.z_scan_mm, target_h
+        )
+        px_per_mm = 1.0 / max(1e-4, self.kinematics.kx_mm_per_px * height_ratio)
+        expected_area_px = 1.12 * (self.config.block_size_mm * px_per_mm) ** 2
+        v_dets = self.vision.detect_blocks_hsv(
+            v_frame,
+            target_color=block.color,
+            expected_area_px=expected_area_px,
+        )
         if not v_dets:
             return None
 
@@ -1229,8 +1519,8 @@ class GantryStateMachine:
             else float(max_radius_mm)
         )
         other_blocks = [b for b in self.planner.blocks if b.id != block.id]
-        target_h = self.config.block_top_height_mm_at(block.x_mm, block.y_mm)
-        min_fine_area_px = 4500.0 if self.serial.pose.z_mm <= 5.0 else 8500.0
+        base_min_area = 4500.0 if self.serial.pose.z_mm <= 5.0 else 8500.0
+        min_fine_area_px = min(base_min_area, 0.45 * expected_area_px)
         candidates = []
         for det in v_dets:
             if det.area_px < min_fine_area_px:
@@ -1275,19 +1565,26 @@ class GantryStateMachine:
         pick_record: PickActionRecord,
         scan_z_mm: float,
         is_retry: bool = False,
+        retry_idx: int = 0,
     ) -> bool:
         """
         Positions the eye-in-hand camera above `block` and refines its (X, Y, angle).
-        For rear-edge blocks requiring cam_my < 0 or whenever the initial
-        hover capture misses the target, captures at wider-FOV z_scan_mm=0.0.
+        For rear-edge blocks requiring cam_my < 0, elevated aluminum-platform blocks, or
+        repeated force-spike retries, elevates Z toward z_scan_mm=0.0 for stable FOV/exposure.
         """
+        if retry_idx == 0 and is_retry:
+            retry_idx = 1
         action_word = "Re-scanning" if is_retry else "Moving camera above"
         raw_cam_mx, raw_cam_my = self.kinematics.plate_to_camera_motor(block.x_mm, block.y_mm)
-        eff_scan_z_mm = (
-            self.config.z_scan_mm
-            if (raw_cam_my < -2.0 and scan_z_mm > self.config.z_scan_mm + 0.5)
-            else scan_z_mm
+        surface_offset = max(
+            0.0,
+            self.config.surface_z_up_mm_at(block.x_mm, block.y_mm) - self.config.course_elevation_mm,
         )
+        base_scan_z = max(self.config.z_scan_mm, scan_z_mm - surface_offset)
+        if (raw_cam_my < -2.0 or retry_idx >= 2) and base_scan_z > self.config.z_scan_mm + 0.5:
+            eff_scan_z_mm = self.config.z_scan_mm
+        else:
+            eff_scan_z_mm = base_scan_z
         cam_mx = max(0.0, min(self.config.travel_x_mm, raw_cam_mx))
         cam_my = max(0.0, min(self.config.travel_y_mm, raw_cam_my))
         pick_record.camera_motor_x = round(cam_mx, 2)
@@ -1361,14 +1658,229 @@ class GantryStateMachine:
         )
         return True
 
-    def _execute_pick_weigh_and_stack(self, block: BlockRecord, can_stage: bool = True) -> Optional[int]:
+    def _select_safe_pick_servo_angle(
+        self,
+        block: BlockRecord,
+        grip_my: float,
+        pick_z_down: float,
+        base_servo_angle: float,
+    ) -> float:
+        """
+        Chooses between symmetric square grasp angles (`base_servo_angle` vs `+90 deg`)
+        so the protruding solenoid points away from active stacks and unpicked neighbors.
+        """
+        candidates = self.planner.valid_pick_servo_angles(
+            base_servo_angle,
+            grip_my,
+            self.config.servo_zero_offset_deg,
+            self.config.servo_max_logical_deg,
+        )
+        if len(candidates) <= 1:
+            return base_servo_angle
+
+        sol_bottom_z = self.planner._SOLENOID_Z0_MM - (
+            pick_z_down + self.planner._CAD_PRESS_OVERTRAVEL_MM
+        )
+        scored = []
+        for ang in candidates:
+            stack_clears = []
+            for zk, cnt in self.planner.stack_counts.items():
+                if cnt <= 0 or zk not in self.config.stack_zones_mm:
+                    continue
+                zx, zy, zz = self.config.stack_zones_mm[zk]
+                top_z_up = zz + cnt * self.config.block_height_mm
+                if top_z_up + 5.0 > sol_bottom_z:
+                    stack_clears.append(
+                        self.planner.solenoid_box_clearance_mm(
+                            block.x_mm,
+                            block.y_mm,
+                            ang,
+                            zx - 10.0,
+                            zx + 10.0,
+                            zy - 10.0,
+                            zy + 10.0,
+                        )
+                    )
+            min_stack_clear = min(stack_clears) if stack_clears else 999.0
+
+            nb_clears = []
+            for other in self.planner.blocks:
+                if other.id == block.id or other.status not in ("DETECTED", "QUEUED"):
+                    continue
+                other_z = (
+                    other.z_mm
+                    if other.z_mm is not None
+                    else self.config.surface_z_up_mm_at(other.x_mm, other.y_mm)
+                )
+                if other_z + self.config.block_height_mm + 3.0 > sol_bottom_z:
+                    nb_clears.append(
+                        self.planner.solenoid_box_clearance_mm(
+                            block.x_mm,
+                            block.y_mm,
+                            ang,
+                            other.x_mm - 10.0,
+                            other.x_mm + 10.0,
+                            other.y_mm - 10.0,
+                            other.y_mm + 10.0,
+                        )
+                    )
+            min_nb_clear = min(nb_clears) if nb_clears else 999.0
+            scored.append((ang, min_stack_clear, min_nb_clear))
+
+        base_ang, base_stack_c, base_nb_c = scored[0]
+        if base_stack_c >= 8.0 and base_nb_c >= 2.0:
+            return base_ang
+
+        best_ang, best_stack_c, best_nb_c = max(
+            scored,
+            key=lambda item: (
+                item[1] >= 6.0,
+                round(min(item[1], 30.0), 1),
+                round(min(item[2], 25.0), 1),
+            ),
+        )
+        improved = (
+            best_stack_c > base_stack_c + 1.0
+            if base_stack_c < 8.0
+            else best_nb_c > base_nb_c + 1.0
+        )
+        if abs(best_ang - base_ang) > 1.0 and improved:
+            reason = (
+                f"active stacks ({best_stack_c:.1f} mm vs {base_stack_c:.1f} mm)"
+                if base_stack_c < 8.0
+                else f"neighboring block ({best_nb_c:.1f} mm vs {base_nb_c:.1f} mm)"
+            )
+            self.log_event(
+                f"Solenoid clearance [PICKING]: rotated Block #{block.id} grasp +90° "
+                f"({base_ang:.1f}° -> {best_ang:.1f}°) to clear {reason}."
+            )
+            return best_ang
+        return base_ang
+
+    def _safe_lift_rotate_z_down(
+        self,
+        block: BlockRecord,
+        pick_z_down: float,
+        weigh_z: float,
+        cur_angle_deg: float = 0.0,
+    ) -> float:
+        """
+        Returns the deepest motor Z_down at which the closed solenoid can safely sweep from
+        `cur_angle_deg` to `weigh_servo_angle_deg` (`0 deg`): clears any active stack within
+        70 mm or queued block within 60 mm that intersects the swept solenoid footprint by
+        +8.0 mm above its top, or stays at `pick_z_down` when the sweep path is clear.
+        """
+        tgt_ang = float(self.config.weigh_servo_angle_deg)
+        sweep_angles = (
+            round(float(cur_angle_deg), 1),
+            round(0.5 * (float(cur_angle_deg) + tgt_ang), 1),
+            round(tgt_ang, 1),
+        )
+        local_max_top_z_up = 0.0
+        for zk, cnt in self.planner.stack_counts.items():
+            if cnt <= 0 or zk not in self.config.stack_zones_mm:
+                continue
+            zx, zy, zz = self.config.stack_zones_mm[zk]
+            if math.hypot(block.x_mm - zx, block.y_mm - zy) <= 70.0:
+                min_clr = min(
+                    self.planner.solenoid_box_clearance_mm(
+                        block.x_mm, block.y_mm, ang, zx - 10.0, zx + 10.0, zy - 10.0, zy + 10.0
+                    )
+                    for ang in sweep_angles
+                )
+                if min_clr < 6.0:
+                    local_max_top_z_up = max(
+                        local_max_top_z_up, zz + cnt * self.config.block_height_mm
+                    )
+        for other in self.planner.blocks:
+            if other.id == block.id or other.status not in ("DETECTED", "QUEUED"):
+                continue
+            if math.hypot(block.x_mm - other.x_mm, block.y_mm - other.y_mm) <= 60.0:
+                min_clr = min(
+                    self.planner.solenoid_box_clearance_mm(
+                        block.x_mm,
+                        block.y_mm,
+                        ang,
+                        other.x_mm - 10.0,
+                        other.x_mm + 10.0,
+                        other.y_mm - 10.0,
+                        other.y_mm + 10.0,
+                    )
+                    for ang in sweep_angles
+                )
+                if min_clr < 6.0:
+                    other_z = (
+                        other.z_mm
+                        if other.z_mm is not None
+                        else self.config.surface_z_up_mm_at(other.x_mm, other.y_mm)
+                    )
+                    local_max_top_z_up = max(
+                        local_max_top_z_up, other_z + self.config.block_height_mm
+                    )
+        if local_max_top_z_up <= 0.0:
+            return round(float(pick_z_down), 2)
+        clear_z = self.planner._SOLENOID_Z0_MM - (local_max_top_z_up + 8.0)
+        return round(max(float(weigh_z), min(float(pick_z_down), clear_z)), 2)
+
+    def _lift_to_weigh_pose(
+        self,
+        block: BlockRecord,
+        grip_my: float,
+        pick_z_down: float,
+        weigh_z: float,
+    ) -> None:
+        """Climbs upward from current Z/angle to `(weigh_z, weigh_servo_angle_deg)` symmetrically."""
+        rot_delta = abs(self.serial.pose.angle_deg - self.config.weigh_servo_angle_deg)
+        rot_clear_z = self._safe_lift_rotate_z_down(
+            block, pick_z_down, weigh_z, cur_angle_deg=self.serial.pose.angle_deg
+        )
+        if rot_delta <= 4.0 or (
+            grip_my >= self.config.servo_safe_y_mm
+            and rot_clear_z >= self.serial.pose.z_mm - 0.5
+        ):
+            self.serial.move_to(
+                z_mm=weigh_z,
+                angle_deg=self.config.weigh_servo_angle_deg,
+                feedrate_mm_s=self.config.feedrate_z_mm_s,
+            )
+            return
+        if rot_clear_z < self.serial.pose.z_mm - 0.2:
+            self.serial.move_to(
+                z_mm=rot_clear_z,
+                feedrate_mm_s=self.config.feedrate_z_mm_s,
+            )
+        self.serial.move_to(
+            angle_deg=self.config.weigh_servo_angle_deg,
+            feedrate_mm_s=self.config.feedrate_fine_mm_s,
+        )
+        if not self.mock_hardware:
+            time.sleep(round(max(0.10, min(0.26, rot_delta / 400.0 + 0.08)), 3))
+        if weigh_z < self.serial.pose.z_mm - 0.2:
+            self.serial.move_to(
+                z_mm=weigh_z,
+                feedrate_mm_s=self.config.feedrate_z_mm_s,
+            )
+
+    def _execute_pick_weigh_and_stack(
+        self,
+        block: BlockRecord,
+        can_stage: bool = True,
+        stack_layers: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    ) -> Optional[int]:
+        t_action_start = time.monotonic()
+        t_fine_total = 0.0
+        t_pick_tare_total = 0.0
+        t_weigh_s = 0.0
+        t_stack_s = 0.0
         pick_record = PickActionRecord(
             block_id=block.id,
             color=block.color,
             target_plate_x=round(block.x_mm, 2),
             target_plate_y=round(block.y_mm, 2),
             target_angle_deg=round(block.angle_deg, 1),
+            started_epoch=round(time.time(), 3),
         )
+        self._last_pick_record = pick_record
         picked_sb = None
         staged_blocker_id: Optional[int] = None
         coarse_x, coarse_y = block.x_mm, block.y_mm
@@ -1383,59 +1895,97 @@ class GantryStateMachine:
             weigh_z = round(min(transit_hover_z, 15.0), 2)
 
             for retry_idx in range(0, max_pick_retries + 1):
+                t_align0 = time.monotonic()
                 self._fine_align_block_with_camera(
                     block,
                     pick_record,
                     scan_z_mm=transit_z,
                     is_retry=(retry_idx > 0),
+                    retry_idx=retry_idx,
                 )
+                t_fine_total += time.monotonic() - t_align0
+                t_pick0 = time.monotonic()
 
                 # Translate plate coordinate to gripper center target
                 grip_mx, grip_my = self.kinematics.plate_to_gripper_motor(block.x_mm, block.y_mm)
                 grip_mx = max(0.0, min(self.config.travel_x_mm, grip_mx))
                 grip_my = max(0.0, min(self.config.travel_y_mm, grip_my))
-                servo_angle = self.kinematics.servo_angle_for_plate_angle(block.angle_deg)
+                pick_z_down = self.config.surface_pick_z_down_mm(block.x_mm, block.y_mm)
+                base_servo_angle = self.kinematics.servo_angle_for_plate_angle(block.angle_deg)
+                servo_angle = self._select_safe_pick_servo_angle(
+                    block, grip_my, pick_z_down, base_servo_angle
+                )
                 pick_record.gripper_motor_x = round(grip_mx, 2)
                 pick_record.gripper_motor_y = round(grip_my, 2)
                 pick_record.servo_angle_deg = servo_angle
 
-                pick_z_down = self.config.surface_pick_z_down_mm(block.x_mm, block.y_mm)
                 if retry_idx == 0 and pick_z_down < self.config.z_pick_mm - 0.1:
                     self.log_event(
                         f"Topology [PICKING]: Block #{block.id} rests on raised aluminum platform -> picking at Z_down={pick_z_down:.2f} mm."
                     )
 
-                dip_z = round(max(weigh_z + 10.0, pick_z_down - 22.0), 2)
                 open_z = round(max(weigh_z, pick_z_down - 24.0), 2)
-                # 1. Move horizontally at stack-safe transit height with wrist at weigh_servo_angle (0 deg)
+                pre_tare_dip_z = round(max(weigh_z + 10.0, pick_z_down - 22.0), 2)
+                # 1. Move horizontally at stack-safe transit_hover_z with wrist at weigh_servo_angle (0 deg)
                 self.serial.move_to(
                     x_mm=grip_mx,
                     y_mm=grip_my,
                     z_mm=transit_hover_z,
                     angle_deg=self.config.weigh_servo_angle_deg,
-                    feedrate_mm_s=self.config.feedrate_fine_mm_s,
+                    feedrate_mm_s=self.config.feedrate_travel_mm_s,
                 )
-                # 2. Conditioning dip (jaws CLOSED, solenoid OFF) to 2 mm above cube top then pull UP to
-                #    weigh_z (<=15 mm) so TARE matches the exact upward Z backlash/cable loop as WEIGH.
-                self.serial.move_to(z_mm=dip_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
-                self.serial.move_to(z_mm=weigh_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
 
-                # 3. Settle and auto-tare HX711 at exact (X, Y, weigh_z, weigh_servo_angle) used by WEIGH
-                pick_record.tare_success = self._auto_tare_scale(f"Pre-pick Block #{block.id}")
-
-                # 4. Rotate wrist at weigh_z, descend closed to open_z, then energize GRIP 0 only for final 24 mm
-                if abs(servo_angle - self.serial.pose.angle_deg) > 0.2:
+                # 2. Symmetric conditioning dip: descend & rotate to (pre_tare_dip_z, servo_angle),
+                #    then climb to (weigh_z, A=0) identically to post-pick WEIGH.
+                need_rot = abs(servo_angle - self.serial.pose.angle_deg) > 0.2
+                need_desc = pre_tare_dip_z > self.serial.pose.z_mm + 0.5
+                if need_rot and need_desc:
+                    self.serial.move_to(
+                        z_mm=pre_tare_dip_z,
+                        angle_deg=servo_angle,
+                        feedrate_mm_s=self.config.feedrate_z_mm_s,
+                    )
+                elif need_rot:
                     self.serial.move_to(
                         angle_deg=servo_angle,
                         feedrate_mm_s=self.config.feedrate_fine_mm_s,
                     )
-                if open_z > self.serial.pose.z_mm + 0.5:
+                elif need_desc:
+                    self.serial.move_to(z_mm=pre_tare_dip_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                self._lift_to_weigh_pose(block, grip_my, pick_z_down, weigh_z)
+
+                # 3. Auto-tare at (grip_mx, grip_my, weigh_z, A=0.0 deg) — zero wrist-twist preload
+                pick_record.tare_success = self._auto_tare_scale(
+                    f"Pre-pick Block #{block.id}",
+                    settle_s=max(self.config.tare_settle_s, 0.30),
+                )
+
+                # 4. Descend & rotate to (open_z, servo_angle), open jaws, and guarded soft PICK
+                need_rot = abs(servo_angle - self.serial.pose.angle_deg) > 0.2
+                need_desc = open_z > self.serial.pose.z_mm + 0.5
+                if need_rot and need_desc:
+                    self.serial.move_to(
+                        z_mm=open_z,
+                        angle_deg=servo_angle,
+                        feedrate_mm_s=self.config.feedrate_z_mm_s,
+                    )
+                elif need_rot:
+                    self.serial.move_to(
+                        angle_deg=servo_angle,
+                        feedrate_mm_s=self.config.feedrate_fine_mm_s,
+                    )
+                elif need_desc:
                     self.serial.move_to(z_mm=open_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+
                 self.serial.set_gripper(closed=False)  # Energize relay to open NC jaws
                 early_limit_z = pick_z_down - self.config.early_force_z_margin_mm
+                pick_target_z = round(
+                    max(open_z, pick_z_down - float(self.config.pick_floor_clearance_mm)), 2
+                )
                 actual_z = self._press_cube_into_surface(
-                    surface_z_mm=pick_z_down,
+                    surface_z_mm=pick_target_z,
                     max_press_mm=self.config.pick_press_max_mm,
+                    force_g=self.config.pick_soft_force_g,
                     approach_offset_mm=self.config.pick_guard_offset_mm,
                     feedrate_press_mm_s=self.config.feedrate_pick_guard_mm_s,
                     guard_force_g=self.config.pick_guard_force_g,
@@ -1448,6 +1998,7 @@ class GantryStateMachine:
                     or abs(self.serial.last_press_delta_g) > 0.5
                 )
                 if hit_early:
+                    t_pick_tare_total += time.monotonic() - t_pick0
                     spike_g = abs(self.serial.last_press_delta_g)
                     self.log_event(
                         f"Misalignment [PICKING]: Early force spike ({spike_g:.1f} g) on Block #{block.id} "
@@ -1464,6 +2015,19 @@ class GantryStateMachine:
                         )
                     pick_record.pick_retries = retry_idx + 1
                     continue
+
+                if (
+                    not self.mock_hardware
+                    and float(self.config.pick_floor_clearance_mm) <= 0.0
+                    and not self.serial.last_press_force_hit
+                ):
+                    pick_record.press_force_hit = False
+                    self.log_event(
+                        f"Warning [PICKING]: PRESS reached maxZ ({actual_z:.2f} mm) without hitting force target "
+                        f"(DF={self.serial.last_press_delta_g:.1f} g) on Block #{block.id}."
+                    )
+                else:
+                    pick_record.press_force_hit = True
 
                 self.serial.set_gripper(closed=True)   # De-energize relay so NC solenoid grips block
                 self._held_block_id = block.id
@@ -1488,41 +2052,48 @@ class GantryStateMachine:
                     picked_sb = nearest_sb
                     self.serial.set_simulated_held_mass(nearest_sb.mass_g)
 
-            # Lift straight UP to weigh_z matching TARE height, direction & wrist angle (0 deg)
-            if grip_my < self.config.servo_safe_y_mm:
-                self.serial.move_to(z_mm=weigh_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
-                if abs(self.serial.pose.angle_deg - self.config.weigh_servo_angle_deg) > 0.2:
-                    self.serial.move_to(
-                        angle_deg=self.config.weigh_servo_angle_deg,
-                        feedrate_mm_s=self.config.feedrate_fine_mm_s,
-                    )
-            else:
-                self.serial.move_to(
-                    z_mm=weigh_z,
-                    angle_deg=self.config.weigh_servo_angle_deg,
-                    feedrate_mm_s=self.config.feedrate_z_mm_s,
-                )
+            # Lift to exact TARE pose (grip_mx, grip_my, weigh_z, A=0.0 deg) along the same upward path
+            self._lift_to_weigh_pose(block, grip_my, pick_z_down, weigh_z)
             if not self.mock_hardware and self.config.weigh_settle_s > 0.0:
                 time.sleep(self.config.weigh_settle_s)
+            t_pick_tare_total += time.monotonic() - t_pick0
 
             # --- PHASE 5B: Weigh Block on HX711 Load Cell & Classify Mass ---
+            t_weigh0 = time.monotonic()
             self.state = "WEIGHING"
             self._check_pause_or_abort()
+            mass_samples: List[float] = []
             try:
-                measured_mass_g = self.serial.weigh_block()
+                w1 = round(float(self.serial.weigh_block()), 2)
+                w2 = round(float(self.serial.weigh_block()), 2)
+                mass_samples = [w1, w2]
+                if not self.mock_hardware and abs(w1 - w2) > 0.75:
+                    w3 = round(float(self.serial.weigh_block()), 2)
+                    mass_samples.append(w3)
+                    measured_mass_g = round(sorted(mass_samples)[1], 2)
+                else:
+                    measured_mass_g = round(0.5 * (w1 + w2), 2)
+                if not self.mock_hardware and abs(self.config.mass_y_comp_g_per_mm) > 1e-9:
+                    y_comp = float(self.config.mass_y_comp_g_per_mm) * (
+                        float(grip_my) - float(self.config.mass_y_comp_ref_mm)
+                    )
+                    measured_mass_g = round(measured_mass_g + y_comp, 2)
                 self._set_mass_reading(round(measured_mass_g, 2), None)
             except Exception as exc:
                 self.log_event(f"Notice: Load cell sample failed ({exc}); assigning default nominal mass 7.05g.")
                 measured_mass_g = 7.05
                 self._set_mass_reading(round(measured_mass_g, 2), str(exc))
+            t_weigh_s = time.monotonic() - t_weigh0
+            t_stack0 = time.monotonic()
 
             block.mass_g = measured_mass_g
             block.mass_class = self.config.classify_mass(measured_mass_g)
             block.status = "WEIGHED"
             pick_record.measured_mass_g = round(measured_mass_g, 2)
             pick_record.mass_class = block.mass_class
+            samples_str = f" (samples={mass_samples})" if mass_samples else ""
             self.log_event(
-                f"Phase 5 [WEIGHING]: Block #{block.id} ({block.color.upper()}) mass = {measured_mass_g:.2f} g "
+                f"Phase 5 [WEIGHING]: Block #{block.id} ({block.color.upper()}) mass = {measured_mass_g:.2f} g{samples_str} "
                 f"-> class [{block.mass_class.upper()}]."
             )
 
@@ -1542,6 +2113,20 @@ class GantryStateMachine:
                 drop_plate_y,
                 exclude_block_id=block.id,
             )
+            hazard_reason = False
+            if blocker is None:
+                blocker = self.planner.would_stack_create_boom_hazard(
+                    zone_key=zone_key,
+                    stack_zones_mm=self.config.stack_zones_mm,
+                    exclude_block_id=block.id,
+                    base_plate_z_down_mm=self.config.base_plate_z_down_mm,
+                    course_elevation_mm=self.config.course_elevation_mm,
+                    aluminum_platform_size_mm=self.config.aluminum_platform_size_mm,
+                    plate_yaw_deg=self.kinematics.plate_yaw_deg,
+                    servo_zero_offset_deg=self.config.servo_zero_offset_deg,
+                    servo_max_logical_deg=self.config.servo_max_logical_deg,
+                )
+                hazard_reason = blocker is not None
 
             stage_pt = None
             if blocker is not None:
@@ -1559,6 +2144,7 @@ class GantryStateMachine:
                     travel_y_mm=self.config.travel_y_mm,
                     min_safe_y_mm=0.0,
                     aluminum_platform_size_mm=self.config.aluminum_platform_size_mm,
+                    base_plate_z_down_mm=self.config.base_plate_z_down_mm,
                 )
                 if stage_pt is None:
                     raise RuntimeError(
@@ -1569,7 +2155,11 @@ class GantryStateMachine:
                 staged_blocker_id = blocker.id
                 drop_plate_x, drop_plate_y = stage_pt
                 drop_z_down = self.config.surface_pick_z_down_mm(drop_plate_x, drop_plate_y)
-                zone_label = f"STAGE_TEMP (Blocked by #{blocker.id})"
+                zone_label = (
+                    f"STAGE_TEMP (Clearance for #{blocker.id})"
+                    if hazard_reason
+                    else f"STAGE_TEMP (Blocked by #{blocker.id})"
+                )
             else:
                 zone_label = f"{zone_key.upper()} ({block.mass_class.upper()})"
 
@@ -1583,8 +2173,13 @@ class GantryStateMachine:
             drop_mx = max(0.0, min(self.config.travel_x_mm, drop_mx))
             drop_my = max(0.0, min(self.config.travel_y_mm, drop_my))
             if staged_blocker_id is not None:
+                stage_why = (
+                    f"Stacking {zone_key.upper()} now would trap/shadow Block #{blocker.id}"
+                    if hazard_reason
+                    else f"Destination {zone_key.upper()} blocked by Block #{blocker.id}"
+                )
                 self.log_event(
-                    f"Phase 6 [STAGING]: Destination {zone_key.upper()} blocked by Block #{blocker.id} "
+                    f"Phase 6 [STAGING]: {stage_why} "
                     f"({blocker.color.upper()} at {blocker.x_mm:.1f}, {blocker.y_mm:.1f}); "
                     f"staging Block #{block.id} at intermediate ({drop_plate_x:.1f}, {drop_plate_y:.1f}) mm "
                     f"-> motor ({drop_mx:.1f}, {drop_my:.1f}, Z_down={drop_z_down:.1f}) mm..."
@@ -1597,8 +2192,12 @@ class GantryStateMachine:
 
             # Smoothly blend horizontal travel & any pre-drop Z adjust into ONE coordinated MOVE
             pre_drop_z_down = round(min(transit_z, max(2.0, drop_z_down - 12.0)), 2)
-            if self.serial.pose.z_mm > transit_z + 0.5:
-                self.serial.move_to(z_mm=transit_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+            rot_clear_z = self._safe_lift_rotate_z_down(
+                block, pick_z_down, transit_hover_z, cur_angle_deg=self.serial.pose.angle_deg
+            )
+            safe_lift_z = round(min(transit_z, rot_clear_z), 2)
+            if self.serial.pose.z_mm > safe_lift_z + 0.5:
+                self.serial.move_to(z_mm=safe_lift_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
             self.serial.move_to(
                 x_mm=drop_mx,
                 y_mm=drop_my,
@@ -1649,6 +2248,15 @@ class GantryStateMachine:
                     continue
                 break
 
+            if (
+                not self.mock_hardware
+                and not self.serial.last_press_force_hit
+            ):
+                self.log_event(
+                    f"Warning [STACKING]: PRESS reached maxZ ({actual_drop_z:.2f} mm) without hitting force target "
+                    f"(DF={self.serial.last_press_delta_g:.1f} g) in {zone_label}."
+                )
+
             self.serial.set_gripper(closed=False)  # Release block only after clean seating
             self._held_block_id = None
             self.serial.set_simulated_held_mass(None)
@@ -1675,12 +2283,33 @@ class GantryStateMachine:
                     picked_sb.x_mm = drop_plate_x
                     picked_sb.y_mm = drop_plate_y
                     picked_sb.angle_deg = 0.0
+                    picked_sb.stack_level = 0
                     picked_sb.picked = False
                 pick_record.status = "STAGED"
             else:
                 block.status = "STACKED"
                 pick_record.status = "SUCCESS"
-            self.publish_telemetry()
+                if self.mock_hardware and self._mock_keep_stacked_visible and picked_sb is not None:
+                    picked_sb.x_mm = drop_plate_x
+                    picked_sb.y_mm = drop_plate_y
+                    picked_sb.angle_deg = 0.0
+                    picked_sb.stack_level = max(0, self.planner.stack_counts.get(zone_key, 1) - 1)
+                    picked_sb.picked = False
+                if stack_layers is not None:
+                    stack_layers.setdefault(zone_key, []).append(
+                        {
+                            "block_id": block.id,
+                            "color": block.color,
+                            "mass_g": round(float(block.mass_g or 0.0), 2),
+                            "mass_class": block.mass_class,
+                            "zone_key": zone_key,
+                            "layer_index": max(0, self.planner.stack_counts.get(zone_key, 1) - 1),
+                            "x_mm": round(drop_plate_x, 2),
+                            "y_mm": round(drop_plate_y, 2),
+                            "z_up_mm": block.z_mm,
+                        }
+                    )
+            t_stack_s = time.monotonic() - t_stack0
         except Exception as exc:
             try:
                 if not self.serial.pose.grip_closed:
@@ -1691,9 +2320,701 @@ class GantryStateMachine:
             pick_record.error = str(exc)
             raise
         finally:
+            pick_record.fine_align_s = round(t_fine_total, 3)
+            pick_record.pick_tare_s = round(t_pick_tare_total, 3)
+            pick_record.weigh_s = round(t_weigh_s, 3)
+            pick_record.stack_s = round(t_stack_s, 3)
+            pick_record.duration_s = round(time.monotonic() - t_action_start, 3)
+            self._last_pick_record = pick_record
             self.reports.record_pick_action(pick_record)
         self.publish_telemetry()
         return staged_blocker_id
+
+    # ------------------------------------------------------------------
+    # Multi-Trial Validation, Final Scan, Recovery & De-Sorter
+    # ------------------------------------------------------------------
+    def _run_final_verification_scan(
+        self,
+        stitcher: CourseMosaicStitcher,
+        stack_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        """Scans the entire course after sorting to confirm zero cubes remain outside stack zones."""
+        self.state = "FINAL_SCANNING"
+        z_scan = self.config.z_scan_mm
+        if self.serial.pose.z_mm > z_scan + 0.5:
+            self.serial.move_to(z_mm=z_scan, feedrate_mm_s=self.config.feedrate_z_mm_s)
+
+        # Sweep from laydown-side back toward origin to avoid deadhead travel
+        grid_pts = list(reversed(self.config.scan_grid_points_mm))
+        self.log_event(
+            f"Validation [FINAL_SCANNING]: Sweeping {len(grid_pts)}-point verification scan..."
+        )
+        leftover_planner = WorldCatalogAndPlanner(
+            dedup_radius_mm=self.config.deduplication_radius_mm,
+            block_height_mm=self.config.block_height_mm,
+        )
+        confirmed_zones: Dict[str, int] = {}
+        waypoints: List[Dict[str, Any]] = []
+
+        for idx, (gx, gy) in enumerate(grid_pts, start=1):
+            self._check_pause_or_abort()
+            self.serial.move_to(x_mm=gx, y_mm=gy, z_mm=z_scan, angle_deg=0.0)
+            frame = self.vision.capture_stationary_frame(gx, gy, z_scan)
+            stitcher.add_tile(frame, gx, gy, z_scan)
+            detections = self.vision.detect_blocks_hsv(frame)
+
+            det_records = []
+            for det in detections:
+                wx, wy = self.kinematics.pixel_to_world_mm(
+                    det.u_px,
+                    det.v_px,
+                    gx,
+                    gy,
+                    z_scan,
+                    z_scan,
+                    target_height_above_surface_mm=self.config.block_height_mm,
+                )
+                if self.config.surface_z_up_mm_at(wx, wy) > self.config.course_elevation_mm + 1e-3:
+                    wx, wy = self.kinematics.pixel_to_world_mm(
+                        det.u_px,
+                        det.v_px,
+                        gx,
+                        gy,
+                        z_scan,
+                        z_scan,
+                        target_height_above_surface_mm=self.config.block_top_height_mm_at(wx, wy),
+                    )
+
+                matched_zone = None
+                for zk, cnt in stack_counts.items():
+                    if cnt <= 0 or zk not in self.config.stack_zones_mm:
+                        continue
+                    if zk != "aluminum" and det.color != zk:
+                        continue
+                    zx, zy, zz = self.config.stack_zones_mm[zk]
+                    top_h = max(
+                        self.config.block_height_mm,
+                        (zz - self.config.course_elevation_mm) + cnt * self.config.block_height_mm,
+                    )
+                    wx_st, wy_st = self.kinematics.pixel_to_world_mm(
+                        det.u_px,
+                        det.v_px,
+                        gx,
+                        gy,
+                        z_scan,
+                        z_scan,
+                        target_height_above_surface_mm=top_h,
+                    )
+                    if math.hypot(wx_st - zx, wy_st - zy) <= 26.0 or math.hypot(wx - zx, wy - zy) <= 26.0:
+                        matched_zone = zk
+                        confirmed_zones[zk] = confirmed_zones.get(zk, 0) + 1
+                        break
+
+                comp_angle = self.kinematics.compensate_block_angle(det.angle_deg)
+                is_leftover = matched_zone is None
+                if is_leftover:
+                    blk = leftover_planner.merge_detection(det.color, wx, wy, comp_angle)
+                    blk.z_mm = self.config.surface_z_up_mm_at(blk.x_mm, blk.y_mm)
+
+                det_records.append({
+                    "color": det.color,
+                    "u_px": round(det.u_px, 1),
+                    "v_px": round(det.v_px, 1),
+                    "area_px": round(det.area_px, 1),
+                    "world_x_mm": round(wx, 2),
+                    "world_y_mm": round(wy, 2),
+                    "matched_stack_zone": matched_zone,
+                    "is_leftover": is_leftover,
+                })
+
+            waypoints.append({
+                "waypoint_index": idx,
+                "motor_x_mm": round(gx, 1),
+                "motor_y_mm": round(gy, 1),
+                "raw_detections": det_records,
+                "leftover_unique_count": len(leftover_planner.blocks),
+            })
+
+        leftover_dicts = [b.to_dict() for b in leftover_planner.blocks]
+        if leftover_dicts:
+            self.log_event(
+                f"Validation [FINAL_SCANNING]: ERROR — detected {len(leftover_dicts)} leftover cube(s) on course!"
+            )
+        else:
+            self.log_event("Validation [FINAL_SCANNING]: Course clear — 0 leftover cubes detected.")
+        return {
+            "waypoints": waypoints,
+            "leftover_blocks": leftover_dicts,
+            "stack_zones_confirmed": confirmed_zones,
+        }
+
+    def _run_recovery_sort(
+        self,
+        leftover_blocks: List[Dict[str, Any]],
+        stack_layers: Dict[str, List[Dict[str, Any]]],
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
+        """Attempts a recovery sort on any cubes left behind on the course after final scan."""
+        self.state = "RECOVERING"
+        self.log_event(
+            f"Validation [RECOVERING]: Attempting recovery sort for {len(leftover_blocks)} leftover cube(s)..."
+        )
+        preserved_counts = dict(self.planner.stack_counts)
+        self.planner.clear()
+        self.planner.stack_counts = preserved_counts
+        for lb in leftover_blocks:
+            blk = self.planner.merge_detection(
+                str(lb["color"]),
+                float(lb["x_mm"]),
+                float(lb["y_mm"]),
+                float(lb.get("angle_deg", 0.0)),
+            )
+            blk.z_mm = self.config.surface_z_up_mm_at(blk.x_mm, blk.y_mm)
+
+        recovery_records: List[Dict[str, Any]] = []
+        _, failed_obstacles = self._run_sort_loop(
+            continue_on_pick_error=True,
+            stack_layers=stack_layers,
+            pick_records_out=recovery_records,
+        )
+        return recovery_records, failed_obstacles
+
+    def _desort_recenter_stack_top(
+        self,
+        zx: float,
+        zy: float,
+        z_up_mm: float,
+        expected_color: Optional[str],
+    ) -> Optional[Tuple[float, float, float]]:
+        """Visual re-centering on a stack top if an unstack pick triggers an early force spike."""
+        z_scan = self.config.z_scan_mm
+        cam_mx, cam_my = self.kinematics.plate_to_camera_motor(zx, zy)
+        cam_mx = max(0.0, min(self.config.travel_x_mm, cam_mx))
+        cam_my = max(0.0, min(self.config.travel_y_mm, cam_my))
+        if self.serial.pose.z_mm > z_scan + 0.5:
+            self.serial.move_to(z_mm=z_scan, feedrate_mm_s=self.config.feedrate_z_mm_s)
+        self.serial.move_to(x_mm=cam_mx, y_mm=cam_my, z_mm=z_scan, angle_deg=0.0)
+        frame = self.vision.capture_stationary_frame(cam_mx, cam_my, z_scan)
+
+        orig_max_area = self.config.max_contour_area_px
+        try:
+            self.config.max_contour_area_px = max(orig_max_area, 55000.0)
+            dets = self.vision.detect_blocks_hsv(frame)
+        finally:
+            self.config.max_contour_area_px = orig_max_area
+
+        top_h = max(
+            self.config.block_height_mm,
+            (z_up_mm - self.config.course_elevation_mm) + self.config.block_height_mm,
+        )
+        best = None
+        best_dist = 14.0
+        for d in dets:
+            if expected_color and d.color != expected_color:
+                continue
+            wx, wy = self.kinematics.pixel_to_world_mm(
+                d.u_px, d.v_px, cam_mx, cam_my, z_scan, z_scan, target_height_above_surface_mm=top_h
+            )
+            dist = math.hypot(wx - zx, wy - zy)
+            if dist < best_dist:
+                best_dist = dist
+                ang = self.kinematics.compensate_block_angle(d.angle_deg)
+                best = (wx, wy, ang)
+        return best
+
+    def _run_desort_phase(
+        self,
+        stack_layers: Dict[str, List[Dict[str, Any]]],
+        unrecovered_obstacles: List[Tuple[float, float]],
+        val_cfg: ValidationConfig,
+        rng: random.Random,
+    ) -> Dict[str, Any]:
+        """De-sorts stacked cubes back to well-spaced random positions on the flat course floor."""
+        t0 = time.monotonic()
+        self.state = "DESORTING"
+        total_stacked = sum(len(v) for v in stack_layers.values())
+        if total_stacked == 0:
+            return {
+                "planned_steps": 0,
+                "placed_blocks": [],
+                "failed_steps": [],
+                "duration_s": 0.0,
+            }
+
+        self.log_event(
+            f"Validation [DESORTING]: Sampling {total_stacked} random course placements "
+            f"(min spacing {val_cfg.min_cube_spacing_mm:.1f} mm)..."
+        )
+        targets = DeSortPlanner.sample_random_targets(
+            count=total_stacked,
+            kinematics=self.kinematics,
+            config=self.config,
+            existing_obstacles=unrecovered_obstacles,
+            min_spacing_mm=val_cfg.min_cube_spacing_mm,
+            random_rotations=val_cfg.random_rotations,
+            rotation_max_deg=val_cfg.rotation_max_deg,
+            allow_pedestal=val_cfg.allow_aluminum_pedestal_scatter,
+            rng=rng,
+        )
+        steps = DeSortPlanner.plan_desort_steps(
+            stack_layers=stack_layers,
+            targets=targets,
+            config=self.config,
+            existing_obstacles=unrecovered_obstacles,
+            plate_yaw_deg=self.kinematics.plate_yaw_deg,
+            rng=rng,
+        )
+
+        placed_blocks: List[Dict[str, Any]] = []
+        failed_steps: List[Dict[str, Any]] = []
+        stack_servo_angle = self.kinematics.servo_angle_for_plate_angle(0.0)
+
+        for step in steps:
+            self._check_pause_or_abort()
+            src_zone = step["source_zone"]
+            src_x = float(step["source_x_mm"])
+            src_y = float(step["source_y_mm"])
+            pick_z_down = float(step["source_z_down_mm"])
+            tgt_x = float(step["target_x_mm"])
+            tgt_y = float(step["target_y_mm"])
+            tgt_ang = float(step["target_angle_deg"])
+            tgt_servo = self.kinematics.servo_angle_for_plate_angle(tgt_ang)
+
+            transit_z = self._safe_transit_z_down()
+            pick_mx, pick_my = self.kinematics.plate_to_gripper_motor(src_x, src_y)
+            pick_mx = max(0.0, min(self.config.travel_x_mm, pick_mx))
+            pick_my = max(0.0, min(self.config.travel_y_mm, pick_my))
+
+            picked_ok = False
+            for attempt in range(3):
+                if self.serial.pose.z_mm > transit_z + 0.5:
+                    self.serial.move_to(z_mm=transit_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                self.serial.move_to(
+                    x_mm=pick_mx,
+                    y_mm=pick_my,
+                    z_mm=transit_z,
+                    angle_deg=stack_servo_angle,
+                    feedrate_mm_s=self.config.feedrate_travel_mm_s,
+                )
+                open_z = round(max(transit_z, pick_z_down - 24.0), 2)
+                if open_z > self.serial.pose.z_mm + 0.5:
+                    self.serial.move_to(z_mm=open_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                self.serial.set_gripper(closed=False)
+                early_limit_z = pick_z_down - self.config.early_force_z_margin_mm
+                actual_z = self._press_cube_into_surface(
+                    surface_z_mm=pick_z_down,
+                    max_press_mm=self.config.pick_press_max_mm,
+                    approach_offset_mm=self.config.pick_guard_offset_mm,
+                    feedrate_press_mm_s=self.config.feedrate_pick_guard_mm_s,
+                    guard_force_g=self.config.pick_guard_force_g,
+                    guard_limit_z_mm=early_limit_z,
+                )
+                hit_early = (actual_z < early_limit_z) and (
+                    self.serial.last_press_force_hit
+                    or self.serial.last_press_guard_hit
+                    or abs(self.serial.last_press_delta_g) > 0.5
+                )
+                if hit_early:
+                    self.log_event(
+                        f"De-sort pick early contact on {src_zone.upper()} layer {step['source_layer']} "
+                        f"(Z={actual_z:.2f} mm, attempt {attempt + 1}/3)."
+                    )
+                    self.serial.move_to(z_mm=transit_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                    self.serial.set_gripper(closed=True)
+                    if attempt < 2:
+                        recentered = self._desort_recenter_stack_top(
+                            src_x, src_y, float(step["source_z_up_mm"]) - self.config.block_height_mm,
+                            step.get("source_color"),
+                        )
+                        if recentered is not None:
+                            rx, ry, rang = recentered
+                            pick_mx, pick_my = self.kinematics.plate_to_gripper_motor(rx, ry)
+                            pick_mx = max(0.0, min(self.config.travel_x_mm, pick_mx))
+                            pick_my = max(0.0, min(self.config.travel_y_mm, pick_my))
+                            stack_servo_angle = self.kinematics.servo_angle_for_plate_angle(rang)
+                    continue
+                picked_ok = True
+                break
+
+            if not picked_ok:
+                failed_steps.append({**step, "error": "De-sort unstack pick hit early contact 3 times"})
+                continue
+
+            self.serial.set_gripper(closed=True)
+            if self.planner.stack_counts.get(src_zone, 0) > 0:
+                self.planner.stack_counts[src_zone] -= 1
+            post_pick_z = self._safe_transit_z_down()
+            self.serial.move_to(z_mm=post_pick_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+
+            # Update mock ground-truth cube to held while transporting
+            moved_sb = None
+            if self.mock_hardware:
+                layer_idx = int(step["source_layer"])
+                candidates_sb = [
+                    sb for sb in self.vision.simulated_blocks
+                    if not sb.picked
+                    and math.hypot(sb.x_mm - src_x, sb.y_mm - src_y) <= 22.0
+                    and sb.stack_level == layer_idx
+                ]
+                if candidates_sb:
+                    moved_sb = candidates_sb[0]
+                    moved_sb.picked = True
+                self.serial.set_simulated_held_mass(step.get("source_mass_g"))
+
+            drop_mx, drop_my = self.kinematics.plate_to_drop_gripper_motor(tgt_x, tgt_y)
+            drop_mx = max(0.0, min(self.config.travel_x_mm, drop_mx))
+            drop_my = max(0.0, min(self.config.travel_y_mm, drop_my))
+            # Pick square-symmetric servo angle (+0 or +90) with best solenoid clearance to placed cubes and active stacks
+            drop_ang_cands = self.planner.valid_pick_servo_angles(
+                tgt_servo,
+                drop_my,
+                self.config.servo_zero_offset_deg,
+                self.config.servo_max_logical_deg,
+            )
+            rem_stack_pts = [
+                (self.config.stack_zones_mm[zk][0], self.config.stack_zones_mm[zk][1])
+                for zk, cnt in self.planner.stack_counts.items()
+                if cnt > 0 and zk in self.config.stack_zones_mm
+            ]
+            obs_pts = (
+                [(b["x_mm"], b["y_mm"]) for b in placed_blocks]
+                + list(unrecovered_obstacles)
+                + rem_stack_pts
+            )
+            if len(drop_ang_cands) > 1 and obs_pts:
+                tgt_servo = max(
+                    drop_ang_cands,
+                    key=lambda a: min(
+                        self.planner.solenoid_box_clearance_mm(
+                            tgt_x, tgt_y, a, ox - 10.0, ox + 10.0, oy - 10.0, oy + 10.0
+                        )
+                        for ox, oy in obs_pts
+                    ),
+                )
+            drop_z_down = self.config.surface_pick_z_down_mm(tgt_x, tgt_y)
+            pre_drop_z = round(min(post_pick_z, max(2.0, drop_z_down - 12.0)), 2)
+
+            self.serial.move_to(
+                x_mm=drop_mx,
+                y_mm=drop_my,
+                z_mm=pre_drop_z,
+                angle_deg=tgt_servo,
+                feedrate_mm_s=self.config.feedrate_travel_mm_s,
+            )
+            held_mass_g = max(0.0, float(step.get("source_mass_g") or 0.0))
+            drop_early_limit_z = drop_z_down - self.config.drop_early_force_z_margin_mm
+            self._press_cube_into_surface(
+                surface_z_mm=drop_z_down,
+                max_press_mm=self.config.drop_press_max_mm,
+                extra_unload_g=held_mass_g,
+                force_g=self.config.drop_press_force_g,
+                approach_offset_mm=self.config.drop_guard_offset_mm,
+                feedrate_press_mm_s=self.config.feedrate_drop_guard_mm_s,
+                guard_force_g=self.config.drop_guard_force_g + held_mass_g,
+                guard_limit_z_mm=drop_early_limit_z,
+            )
+            self.serial.set_gripper(closed=False)
+            self.serial.set_simulated_held_mass(None)
+            post_drop_z = round(min(self._safe_transit_z_down(), max(2.0, drop_z_down - 12.0)), 2)
+            self.serial.move_to(z_mm=post_drop_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
+            self.serial.set_gripper(closed=True)
+
+            if self.mock_hardware and moved_sb is not None:
+                moved_sb.x_mm = tgt_x
+                moved_sb.y_mm = tgt_y
+                moved_sb.angle_deg = tgt_ang
+                moved_sb.stack_level = 0
+                moved_sb.picked = False
+
+            placed_blocks.append({
+                "x_mm": tgt_x,
+                "y_mm": tgt_y,
+                "angle_deg": tgt_ang,
+                "color": step.get("source_color"),
+                "mass_g": step.get("source_mass_g"),
+                "source_zone": src_zone,
+                "source_layer": step.get("source_layer"),
+            })
+            self.log_event(
+                f"De-sort {step['step_index']}/{len(steps)}: {src_zone.upper()}[{step['source_layer']}] -> "
+                f"({tgt_x:.1f}, {tgt_y:.1f}) mm @ {tgt_ang:.1f}°"
+            )
+            if not self.mock_hardware and val_cfg.solenoid_cooldown_s > 0.0:
+                time.sleep(val_cfg.solenoid_cooldown_s)
+
+        if self.serial.pose.z_mm > self.config.z_scan_mm + 0.5 or abs(self.serial.pose.angle_deg) > 0.5:
+            self.serial.move_to(
+                z_mm=self.config.z_scan_mm,
+                angle_deg=0.0,
+                feedrate_mm_s=self.config.feedrate_z_mm_s,
+            )
+
+        return {
+            "planned_steps": len(steps),
+            "placed_blocks": placed_blocks,
+            "failed_steps": failed_steps,
+            "duration_s": round(time.monotonic() - t0, 2),
+        }
+
+    def _run_validation_suite(self) -> None:
+        """Runs a multi-trial automated validation + de-sort loop with full analytics & stitched course images."""
+        val_cfg = self._validation_config or ValidationConfig()
+        suite = self.validation_store.create_suite(val_cfg, mock_hardware=self.mock_hardware)
+        suite_id = suite["suite_id"]
+        rng = random.Random(val_cfg.random_seed)
+
+        self._validation_live = {
+            "running": True,
+            "suite_id": suite_id,
+            "current_trial": 0,
+            "total_trials": val_cfg.num_trials,
+            "phase": "STARTING",
+            "stop_requested": False,
+            "started_epoch": suite["start_epoch"],
+            "last_trial_summary": None,
+            "aggregate_preview": None,
+        }
+        self.log_event(f"Started validation suite {suite_id} ({val_cfg.num_trials} trials).")
+        self.publish_telemetry()
+
+        all_trials: List[Dict[str, Any]] = []
+        prev_ground_truth: Optional[List[Dict[str, Any]]] = None
+        last_cal_summary: Dict[str, Any] = {}
+        final_status = "COMPLETED"
+        final_error: Optional[str] = None
+        self._mock_keep_stacked_visible = self.mock_hardware
+
+        try:
+            for trial_num in range(1, val_cfg.num_trials + 1):
+                self._check_pause_or_abort()
+                t_trial0 = time.monotonic()
+                self._validation_live["current_trial"] = trial_num
+                self._validation_live["phase"] = "RUNNING"
+                self.reports.start_new_run(mock_hardware=self.mock_hardware)
+                self.planner.clear()
+                stack_layers: Dict[str, List[Dict[str, Any]]] = {
+                    zk: [] for zk in self.config.stack_zones_mm
+                }
+                phase_durations: Dict[str, float] = {}
+
+                self.log_event(
+                    f"=== Validation Trial {trial_num}/{val_cfg.num_trials} ({suite_id}) ==="
+                )
+
+                # 1. Calibration
+                t_cal0 = time.monotonic()
+                if trial_num == 1 or val_cfg.recalibrate_each_trial or not self.kinematics.calibrated:
+                    self._validation_live["phase"] = "CALIBRATING"
+                    last_cal_summary = self._run_calibration_phase()
+                else:
+                    self.kinematics.drift_x_mm = 0.0
+                    self.kinematics.drift_y_mm = 0.0
+                phase_durations["calibration_s"] = round(time.monotonic() - t_cal0, 2)
+
+                # 2. Initial Scan + Before Stitched Orthomosaic
+                self._validation_live["phase"] = "SCANNING"
+                before_stitcher = CourseMosaicStitcher(self.config, self.kinematics)
+                t_scan0 = time.monotonic()
+                scan_waypoints = self._run_initial_scan_phase(stitcher=before_stitcher)
+                phase_durations["scan_s"] = round(time.monotonic() - t_scan0, 2)
+                cataloged_snapshot = [b.to_dict() for b in self.planner.blocks]
+                before_raw = before_stitcher.finalize_raw()
+                before_ann = before_stitcher.render_annotated(
+                    before_raw,
+                    cataloged_snapshot,
+                    self.config.stack_zones_mm,
+                    self.config.aluminum_platform_size_mm,
+                    ground_truth_placements=prev_ground_truth,
+                    title=f"{suite_id} T{trial_num} BEFORE ({len(cataloged_snapshot)} detected)",
+                )
+
+                # 3. Sort Loop (robot remains blind to red=aluminum & GT)
+                self._validation_live["phase"] = "SORTING"
+                t_sort0 = time.monotonic()
+                primary_picks: List[Dict[str, Any]] = []
+                _, failed_obstacles = self._run_sort_loop(
+                    continue_on_pick_error=True,
+                    stack_layers=stack_layers,
+                    pick_records_out=primary_picks,
+                )
+                phase_durations["sort_s"] = round(time.monotonic() - t_sort0, 2)
+
+                # 4. Final Verification Scan + After Stitched Orthomosaic
+                self._validation_live["phase"] = "FINAL_SCANNING"
+                after_stitcher = CourseMosaicStitcher(self.config, self.kinematics)
+                t_fscan0 = time.monotonic()
+                final_scan_res = self._run_final_verification_scan(
+                    after_stitcher, dict(self.planner.stack_counts)
+                )
+                phase_durations["final_scan_s"] = round(time.monotonic() - t_fscan0, 2)
+                after_raw = after_stitcher.finalize_raw()
+                after_ann = after_stitcher.render_annotated(
+                    after_raw,
+                    [],
+                    self.config.stack_zones_mm,
+                    self.config.aluminum_platform_size_mm,
+                    leftover_blocks=final_scan_res.get("leftover_blocks"),
+                    stack_counts=dict(self.planner.stack_counts),
+                    title=(
+                        f"{suite_id} T{trial_num} AFTER "
+                        f"(Leftovers: {len(final_scan_res.get('leftover_blocks') or [])})"
+                    ),
+                )
+
+                # 5. Recovery Sort if any leftover cubes remain on course
+                recovery_actions: List[Dict[str, Any]] = []
+                unrecovered_obstacles = list(failed_obstacles)
+                leftovers = final_scan_res.get("leftover_blocks") or []
+                t_rec0 = time.monotonic()
+                if leftovers and val_cfg.attempt_recovery_sort:
+                    self._validation_live["phase"] = "RECOVERING"
+                    try:
+                        recovery_actions, rec_failed = self._run_recovery_sort(leftovers, stack_layers)
+                        for obs in rec_failed:
+                            if all(math.hypot(obs[0] - o[0], obs[1] - o[1]) > 5.0 for o in unrecovered_obstacles):
+                                unrecovered_obstacles.append(obs)
+                    except Exception as rec_exc:
+                        exc_str = str(rec_exc)
+                        if (
+                            isinstance(rec_exc, _ManualModeInterrupt)
+                            or self._estop_active
+                            or not self._running
+                            or "EMERGENCY_STOP" in exc_str
+                            or "CRASH_DETECTED" in exc_str
+                            or "STALL" in exc_str
+                        ):
+                            raise
+                        self.log_event(
+                            f"Validation [RECOVERING]: Non-fatal recovery sort error: {rec_exc}"
+                        )
+                        for lb in leftovers:
+                            pos = (round(float(lb["x_mm"]), 2), round(float(lb["y_mm"]), 2))
+                            if all(math.hypot(pos[0] - o[0], pos[1] - o[1]) > 5.0 for o in unrecovered_obstacles):
+                                unrecovered_obstacles.append(pos)
+                elif leftovers:
+                    for lb in leftovers:
+                        unrecovered_obstacles.append((round(float(lb["x_mm"]), 2), round(float(lb["y_mm"]), 2)))
+                phase_durations["recovery_s"] = round(time.monotonic() - t_rec0, 2)
+
+                # 6. De-Sort onto random spaced positions for next trial
+                desort_res: Dict[str, Any] = {
+                    "planned_steps": 0,
+                    "placed_blocks": [],
+                    "failed_steps": [],
+                    "duration_s": 0.0,
+                }
+                next_gt: Optional[List[Dict[str, Any]]] = None
+                if trial_num < val_cfg.num_trials and not self._validation_stop_requested:
+                    self._validation_live["phase"] = "DESORTING"
+                    desort_res = self._run_desort_phase(
+                        stack_layers=stack_layers,
+                        unrecovered_obstacles=unrecovered_obstacles,
+                        val_cfg=val_cfg,
+                        rng=rng,
+                    )
+                    next_gt = list(desort_res.get("placed_blocks") or [])
+                    for ox, oy in unrecovered_obstacles:
+                        next_gt.append({"x_mm": ox, "y_mm": oy, "angle_deg": 0.0, "unrecovered": True})
+
+                phase_durations["total_trial_s"] = round(time.monotonic() - t_trial0, 2)
+                self.reports.finish_run(status="COMPLETED")
+
+                trial_data: Dict[str, Any] = {
+                    "suite_id": suite_id,
+                    "trial_num": trial_num,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "calibration": dict(last_cal_summary),
+                    "scan_waypoints": scan_waypoints,
+                    "cataloged_blocks": cataloged_snapshot,
+                    "ground_truth_placements": prev_ground_truth,
+                    "pick_actions": primary_picks,
+                    "final_scan": final_scan_res,
+                    "recovery_actions": recovery_actions,
+                    "desort": desort_res,
+                    "phase_durations_s": phase_durations,
+                    "human_review": {
+                        "verified": False,
+                        "verdict": "unreviewed",
+                        "notes": "",
+                        "reviewed_at": None,
+                    },
+                }
+                trial_data["evaluation"] = ValidationAnalytics.evaluate_trial(trial_data, val_cfg)
+
+                self.validation_store.save_trial(
+                    suite_id,
+                    trial_data,
+                    images={
+                        "before_raw": before_raw,
+                        "before_annotated": before_ann,
+                        "after_raw": after_raw,
+                        "after_annotated": after_ann,
+                    },
+                )
+                all_trials.append(trial_data)
+
+                agg = ValidationAnalytics.aggregate_suite(all_trials, val_cfg, self.config)
+                ev = trial_data["evaluation"]
+                suite["trials_completed"] = len(all_trials)
+                suite["duration_s"] = round(time.time() - suite["start_epoch"], 2)
+                suite["trials_index"].append({
+                    "trial_num": trial_num,
+                    "detected": ev["cataloged_count"],
+                    "leftovers": ev["leftover_count"],
+                    "al_correct": ev["load_cell"]["al_correct"],
+                    "median_place_s": ev["timing"]["placement_s"]["median"],
+                    "mean_place_s": ev["timing"]["placement_s"]["mean"],
+                    "perfect": ev["perfect_trial"],
+                    "human_review": trial_data["human_review"],
+                })
+                suite["aggregate"] = agg
+                self.validation_store.update_suite_summary(suite_id, suite, all_trials)
+
+                self._validation_live["last_trial_summary"] = suite["trials_index"][-1]
+                self._validation_live["aggregate_preview"] = {
+                    "detection_accuracy_pct": agg["detection"]["detection_accuracy_pct"],
+                    "aluminum_accuracy_pct": agg["load_cell"]["accuracy_pct"],
+                    "median_place_s": agg["timing"]["cube_placement_s"]["median"],
+                    "mean_place_s": agg["timing"]["cube_placement_s"]["mean"],
+                    "min_place_s": agg["timing"]["cube_placement_s"]["min"],
+                    "max_place_s": agg["timing"]["cube_placement_s"]["max"],
+                    "clean_final_scan_rate_pct": agg["detection"]["clean_final_scan_rate_pct"],
+                }
+                self.publish_telemetry()
+
+                prev_ground_truth = next_gt
+                if self._validation_stop_requested:
+                    final_status = "STOPPED"
+                    self.log_event(f"Validation suite {suite_id} stopped cleanly after Trial {trial_num}.")
+                    break
+
+            # Return cleanly to park pose
+            self.serial.move_to(z_mm=self.config.z_scan_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
+            self.serial.move_to(x_mm=20.0, y_mm=30.0, angle_deg=0.0)
+            self._auto_tare_scale("Post-validation park")
+            self._set_mass_reading(0.00, None)
+            self.state = "COMPLETE"
+            self.log_event(
+                f"Validation suite {suite_id} {final_status}: {len(all_trials)}/{val_cfg.num_trials} trials completed."
+            )
+            try:
+                self.serial.play_chime("TADA")
+            except Exception:
+                pass
+        except Exception as exc:
+            final_status = "ESTOPPED" if self._estop_active else "ERROR"
+            final_error = str(exc)
+            raise
+        finally:
+            self._mock_keep_stacked_visible = False
+            self._validation_live["running"] = False
+            self._validation_live["phase"] = final_status
+            suite["status"] = final_status
+            suite["end_time"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            suite["duration_s"] = round(time.time() - suite["start_epoch"], 2)
+            suite["error"] = final_error
+            if all_trials:
+                suite["aggregate"] = ValidationAnalytics.aggregate_suite(all_trials, val_cfg, self.config)
+            self.validation_store.update_suite_summary(suite_id, suite, all_trials)
 
     # ------------------------------------------------------------------
     # Xbox Series X|S Manual Teleoperation Mode

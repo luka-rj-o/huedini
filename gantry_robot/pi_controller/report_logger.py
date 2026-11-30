@@ -94,6 +94,13 @@ class PickActionRecord:
     stack_zone: str = ""
     pick_retries: int = 0
     drop_retries: int = 0
+    started_epoch: Optional[float] = None
+    duration_s: Optional[float] = None
+    fine_align_s: Optional[float] = None
+    pick_tare_s: Optional[float] = None
+    weigh_s: Optional[float] = None
+    stack_s: Optional[float] = None
+    press_force_hit: bool = True
     status: str = "PENDING"  # PENDING, SUCCESS, FAILED
     error: Optional[str] = None
 
@@ -427,3 +434,23 @@ class RunReportRecorder:
         if latest_id:
             return self.get_report(latest_id)
         return None
+
+    def delete_report(self, run_id: str) -> bool:
+        if not run_id or not all(c.isalnum() or c in "_-" for c in run_id):
+            return False
+        with self._lock:
+            if self._current_report and self._current_report.get("run_id") == run_id:
+                raise RuntimeError("ACTIVE_RUN")
+            removed = False
+            for ext in (".json", ".md"):
+                target = self.reports_dir / f"{run_id}{ext}"
+                if target.is_file():
+                    target.unlink()
+                    removed = True
+            before_len = len(self._history_cache)
+            self._history_cache = [
+                entry for entry in self._history_cache if entry.get("run_id") != run_id
+            ]
+            if len(self._history_cache) != before_len:
+                removed = True
+            return removed

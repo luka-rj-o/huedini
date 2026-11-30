@@ -48,15 +48,15 @@ class GantryConfig:
     steps_per_mm_z: float = 50.0
 
     # --- Physical Motor Travel Strokes from Homed (0, 0, 0) (mm) ---
-    # Z=0 is at the TOP when homed; positive motor Z_down moves DOWNWARD up to 70.36 mm.
+    # Z=0 is at the TOP when homed; positive motor Z_down moves DOWNWARD up to 69.10 mm.
     # Full mechanical strokes: (227.0, 128.0, 76.7) mm.
     # Note: Course is elevated 1/4" (6.35 mm) above the machine base plate.
-    # Bottom descent is preserved at 70.36 mm (76.71 - 6.35 = 70.36 mm).
+    # Calibrated bottom floor descent is 69.10 mm (75.45 - 6.35 = 69.10 mm).
     course_elevation_mm: float = 6.35
     travel_x_mm: float = 227.0
     travel_y_mm: float = 128.0
     travel_z_max_mm: float = 76.7
-    travel_z_bottom_mm: float = 70.36
+    travel_z_bottom_mm: float = 69.10
 
     # --- CAD Homed Datum & Component Positions in Course/Plate Coordinates (0, 0, 0) ---
     # 1. Tower datum origin wrt course origin: 28.5 mm right, 43.5 mm behind, 127.5 mm above
@@ -92,12 +92,12 @@ class GantryConfig:
     course_origin_y_mm: float = 0.0   # Coincident with fiducial back edge Y = 0.0 -> Y in [0.0 .. 152.4]
 
     # --- Motor Z Travel Coordinates (mm down from Z=0 top home) ---
-    # With 1/4" (6.35 mm) floor elevation, pick descent is 70.36 mm down (76.71 - 6.35)
+    # With 1/4" (6.35 mm) floor elevation, calibrated pick descent is 69.10 mm down (75.45 - 6.35)
     z_scan_mm: float = 0.0         # Scan at top home height (Z_down = 0.0 mm -> Cam Z = 135.4 mm above plate)
     z_hover_mm: float = 25.0       # Safe travel hover height (Z_down = 25.0 mm)
-    z_pick_mm: float = 70.36       # Full descent to pick block on elevated course floor (76.71 - 6.35 mm)
-    # Motor Z_down corresponding to Z=0.0 machine base plate (course floor 6.35 mm -> 70.36 mm down)
-    base_plate_z_down_mm: float = 76.71
+    z_pick_mm: float = 69.10       # Full descent to pick block on elevated course floor (75.45 - 6.35 mm)
+    # Motor Z_down corresponding to Z=0.0 machine base plate (course floor 6.35 mm -> 69.10 mm down)
+    base_plate_z_down_mm: float = 75.45
 
     # --- Block Geometry & 4 Mass Classes (20 x 20 mm cubes) ---
     block_size_mm: float = 20.0
@@ -113,7 +113,7 @@ class GantryConfig:
     )
 
     # --- Motion Feedrates (mm/s), Surface Press, Scan Settling, and EE Rotation Clearance ---
-    feedrate_travel_mm_s: float = 100.0  # Firmware caps X at 60.0 mm/s, Y at 100.0 mm/s
+    feedrate_travel_mm_s: float = 130.0  # Firmware caps X at 75.0 mm/s, Y at 130.0 mm/s
     feedrate_z_mm_s: float = 35.0
     feedrate_fine_mm_s: float = 40.0
     feedrate_press_mm_s: float = 8.0     # Controlled downward press (<0.8 mm per HX711 sample)
@@ -123,22 +123,27 @@ class GantryConfig:
     pick_guard_offset_mm: float = 80.0     # Start HX711 force-guarded PRESS directly from current Z hover
     drop_guard_offset_mm: float = 80.0     # Start HX711 force-guarded PRESS directly from pre-drop Z hover
     fine_align_max_radius_mm: float = 18.0  # Max association radius for Phase 5A fine alignment (blocks hijacking)
-    pick_press_max_mm: float = 2.5       # Max downward press past nominal pick surface
+    pick_press_max_mm: float = 0.0       # Stop at pick_target_z without pushing into the floor
+    pick_floor_clearance_mm: float = 0.2 # Hover clearance above nominal floor to avoid upward slam
+    pick_soft_force_g: float = 20.0      # Gentle touch force cap if floor is locally high
     drop_press_max_mm: float = 2.5       # Max downward press past nominal drop surface (firmly pins cube on release)
-    press_force_g: float = 85.0          # Upward load-cell delta target during open-jaw PICK press
-    pick_guard_force_g: float = 95.0     # Early-collision threshold during PICK guarded approach
+    press_force_g: float = 65.0          # Upward load-cell delta target during open-jaw PICK press
+    pick_guard_force_g: float = 85.0     # Early-collision threshold during PICK guarded approach
     drop_guard_force_g: float = 95.0     # Early-collision threshold (above held mass) during DROP guarded approach
     drop_press_force_g: float = 120.0    # Upward load-cell delta target beyond cube weight before releasing on DROP
     early_force_z_margin_mm: float = 4.5  # Force trigger above (pick_z_down - margin) flags PICK misalignment
     drop_early_force_z_margin_mm: float = 9.0  # Real obstacles are ~20 mm tall; within 9.0 mm is normal drop seating
     max_pick_misalign_retries: int = 3   # Consecutive early force-spike retries on PICK (3 retries = 4 total attempts)
     max_drop_collision_retries: int = 3  # Consecutive early force-spike retries on DROP (3 retries = 4 total attempts)
-    scan_settle_s: float = 0.45
+    scan_settle_s: float = 0.25
     tare_settle_s: float = 0.25          # Mechanical + servo settling before HX711 TARE
-    weigh_settle_s: float = 0.25         # Post-lift cantilever settling before HX711 WEIGH
+    weigh_settle_s: float = 0.35         # Post-lift cantilever settling before HX711 WEIGH
+    mass_y_comp_g_per_mm: float = 0.0    # Disabled after mechanical umbilical tie-down on Y carriage
+    mass_y_comp_ref_mm: float = 50.0     # Neutral reference Y position (mm) for Y hysteresis compensation
     weigh_servo_angle_deg: float = 0.0   # Keep wrist clear of camera FOV and matched across TARE and WEIGH
     servo_safe_y_mm: float = 10.0
     servo_zero_offset_deg: float = 6.0   # Mechanical neutral trim calibrated in UI (matches servo_trim.json)
+    servo_max_logical_deg: float = 90.0  # Reachable positional travel limit of wrist MG90S
 
     # --- Xbox Series X|S Manual Teleoperation Parameters ---
     teleop_hz: float = 20.0
@@ -227,7 +232,7 @@ class GantryConfig:
             "red": (250.2, 115.0, 6.35),
             "green": (210.2, 115.0, 6.35),
             "blue": (170.2, 115.0, 6.35),
-            "aluminum": (224.6, 44.5, 18.5),
+            "aluminum": (224.6, 44.5, 19.3),
         }
     )
     # Aluminum pedestal is a 76.2 x 76.2 mm (3" x 3") raised square centered at stack_zones_mm["aluminum"][:2]
@@ -238,27 +243,32 @@ class GantryConfig:
     max_contour_area_px: float = 35000.0
     deduplication_radius_mm: float = 18.0
 
-    # --- Classical Computer Vision HSV Color Ranges ---
+    # --- Classical Computer Vision HSV Color Ranges & Perceptual Gates ---
+    red_min_rg_diff: int = 48  # Excess-red gate (R - G >= 48) captures shadowed red while rejecting MDF wood & shadows
+    red_crimson_min_rg_diff: int = 28  # Lower R-G gate on crimson/magenta band (H>=138) for dark/glared red on white pedestal
+    green_min_gr_diff: int = 8  # Light excess-green gate (G - R >= 8) keeps 0 FP at low V on white pedestal
+    blue_min_br_diff: int = 20  # Excess-blue gate (B - R >= 20) rejects pale blue reflections/glare on white pedestal
+    blue_min_bg_diff: int = 20  # Excess-blue gate (B - G >= 20) rejects cool cyan/gray platform shadows
     hsv_ranges: Dict[str, HSVRange] = field(
         default_factory=lambda: {
             "red": HSVRange(
                 name="red",
-                lower1=(0, 110, 80),
+                lower1=(0, 85, 42),
                 upper1=(10, 255, 255),
-                lower2=(168, 110, 80),
+                lower2=(138, 80, 40),
                 upper2=(179, 255, 255),
                 display_hex="#ef4444",
             ),
             "green": HSVRange(
                 name="green",
-                lower1=(38, 90, 70),
-                upper1=(85, 255, 255),
+                lower1=(36, 40, 24),
+                upper1=(95, 255, 255),
                 display_hex="#22c55e",
             ),
             "blue": HSVRange(
                 name="blue",
-                lower1=(98, 100, 70),
-                upper1=(132, 255, 255),
+                lower1=(100, 108, 35),
+                upper1=(130, 255, 255),
                 display_hex="#3b82f6",
             ),
             "yellow": HSVRange(

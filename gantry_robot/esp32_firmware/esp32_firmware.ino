@@ -92,20 +92,20 @@ const int SETUP_STALL_SENS_Y  = 0;   // Disabled during Y moves (prioritizes dri
 const int SETUP_STALL_SENS_Z  = 40;  // Triggers at SG_RESULT <= 80 (Z UP cruise min ~228 at 35 mm/s)
 
 // Per-axis defaults (speeds in microsteps/s, peak S-curve acceleration in microsteps/s^2)
-const float DEFAULT_MAX_SPEED_X   = 12000.0f; // 60.0 mm/s on 8mm-lead screw @ 8x (200 steps/mm)
-const float DEFAULT_ACCEL_X       = 40000.0f; // 200.0 mm/s^2 peak S-curve accel on 8mm-lead screw @ 8x
+const float DEFAULT_MAX_SPEED_X   = 15000.0f; // 75.0 mm/s on 8mm-lead screw @ 8x (200 steps/mm)
+const float DEFAULT_ACCEL_X       = 56000.0f; // 280.0 mm/s^2 peak S-curve accel on 8mm-lead screw @ 8x
 const float DEFAULT_HOME_SPEED_X  = 3200.0f;  // 16.0 mm/s @ 8x (same physical speed & StallGuard4 back-EMF)
 
 const float DEFAULT_MAX_SPEED_Z   = 1750.0f;  // 35.0 mm/s on 8mm-lead screw @ 2x (50 steps/mm)
 const float DEFAULT_ACCEL_Z       = 6000.0f;  // 120.0 mm/s^2 peak S-curve accel on 8mm-lead screw @ 2x
 const float DEFAULT_HOME_SPEED_XZ = 800.0f;   // 16.0 mm/s @ 2x (calibrated for healthy back-EMF)
 
-const float DEFAULT_MAX_SPEED_Y   = 4000.0f;  // 100.0 mm/s on 40mm/rev GT2 20T belt @ 8x (40.0 steps/mm)
-const float DEFAULT_ACCEL_Y       = 9600.0f;  // 240.0 mm/s^2 peak S-curve accel @ 8x (verified 0.00 mm drift)
+const float DEFAULT_MAX_SPEED_Y   = 5200.0f;  // 130.0 mm/s on 40mm/rev GT2 20T belt @ 8x (40.0 steps/mm)
+const float DEFAULT_ACCEL_Y       = 14400.0f; // 360.0 mm/s^2 peak S-curve accel @ 8x
 const float DEFAULT_HOME_SPEED_Y  = 2000.0f;  // 50.0 mm/s (1.25 rev/s) @ 8x in native StealthChop2
 
 const int   DEFAULT_HOME_SENS     = 60;      // Homing sensitivity threshold for X and Z lead screws (SGTHRS=60)
-const int   DEFAULT_HOME_SENS_Y   = 35;      // Calibrated Y StallGuard4 threshold (stall ~56-60, cruise ~82-142, 0.00 px repeat)
+const int   DEFAULT_HOME_SENS_Y   = 45;      // Calibrated Y StallGuard4 threshold @ 2000 steps/s (triggers <= 90; cruise avg ~127, max ~148)
 
 // X: Lead screw 8.0 mm/rev @ 8x microsteps -> 200.0 microsteps/mm.
 // Z: Lead screw 8.0 mm/rev @ 2x microsteps -> 50.0 microsteps/mm.
@@ -175,9 +175,9 @@ const unsigned long HOME_PRE_SETTLE_MS = 50;
 
 // Per-axis cap applied to MOVE feedrates (microsteps/s) so each axis stays inside its verified
 // S-curve + StallGuard operating envelope.
-const float MAX_FEED_SPEED_X  = DEFAULT_MAX_SPEED_X;  // 12000 steps/s = 60.0 mm/s @ 8x
+const float MAX_FEED_SPEED_X  = DEFAULT_MAX_SPEED_X;  // 15000 steps/s = 75.0 mm/s @ 8x
 const float MAX_FEED_SPEED_Z  = DEFAULT_MAX_SPEED_Z;  // 1750 steps/s = 35.0 mm/s @ 2x
-const float MAX_FEED_SPEED_Y  = DEFAULT_MAX_SPEED_Y;  // 4000 steps/s = 100.0 mm/s @ 8x
+const float MAX_FEED_SPEED_Y  = DEFAULT_MAX_SPEED_Y;  // 5200 steps/s = 130.0 mm/s @ 8x
 
 // Stall detection during moves only runs near full (cruise) speed
 const float STALL_CHECK_SPEED_RATIO = 0.9f;
@@ -1675,6 +1675,9 @@ void handlePressGcode(String params) {
   bool forceReached = false;
   bool guardTripped = false;
   bool slowedForContact = false;
+  unsigned long slowDecelStartUs = 0;
+  float slowStartVPeak = scZ.vPeak;
+  const float targetSlowSteps = max(40.0f, 8.0f * zAx.stepsPerMm);
   startStepEngine(&scZ, 1);
   while (tickStepEngine(&scZ, 1, moveStartUs)) {
     yieldWdt(lastWdtYieldMs);
@@ -1688,14 +1691,19 @@ void handlePressGcode(String params) {
       return;
     }
 
-    // Two-stage guarded descent: cruise fast in open air, then decelerate to gentle 8.0 mm/s
-    // for the final ~5 mm contact window so 10 Hz HX711 latency never slams the load cell beam.
-    if (!forceReached && !slowedForContact && hasGuard && pressSpeedMmS > 9.0f) {
+    // Two-stage guarded descent: cruise smoothly, then ramp vPeak down within Z accel limit
+    // to gentle 8.0 mm/s for the final contact window so HX711 latency never slams the load cell.
+    if (!forceReached && hasGuard && pressSpeedMmS > 9.0f && scZ.vPeak > targetSlowSteps) {
       float curLiveZmm = (float)scZ.curPos / zAx.stepsPerMm;
-      float slowStartZmm = max(curZmm, guardLimitZmm - 1.5f);
+      float slowStartZmm = max(curZmm, guardLimitZmm - 3.5f);
       if (curLiveZmm >= slowStartZmm) {
-        slowedForContact = true;
-        scZ.vPeak = min(scZ.vPeak, max(40.0f, 8.0f * zAx.stepsPerMm));
+        if (!slowedForContact) {
+          slowedForContact = true;
+          slowDecelStartUs = micros();
+          slowStartVPeak = scZ.vPeak;
+        }
+        float dtSlow = (float)(micros() - slowDecelStartUs) * 1e-6f;
+        scZ.vPeak = max(targetSlowSteps, slowStartVPeak - max(10.0f, zAx.acceleration) * dtSlow);
         scZ.decelDist = min(scZ.decelDist, ((float)PI * scZ.vPeak * scZ.vPeak) / (4.0f * max(10.0f, zAx.acceleration)));
       }
     }

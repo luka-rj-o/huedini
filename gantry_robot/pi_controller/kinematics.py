@@ -695,6 +695,121 @@ class WorldCatalogAndPlanner:
     # Exact Onshape V3 Gantry moving-stage CAD clearance parameters (mm)
     _CAD_PRESS_OVERTRAVEL_MM: float = 3.5
     _CAD_CLEARANCE_MARGIN_MM: float = 5.0
+    _SOLENOID_U_MIN_MM: float = 18.0
+    _SOLENOID_U_MAX_MM: float = 53.0
+    _SOLENOID_V_HALF_MM: float = 8.5
+    _SOLENOID_Z0_MM: float = 92.7
+    _SOLENOID_PAD_MM: float = 4.0
+
+    @staticmethod
+    def valid_pick_servo_angles(
+        base_servo_angle_deg: float,
+        grip_my_mm: float,
+        servo_zero_offset_deg: float = 6.0,
+        servo_max_logical_deg: float = 90.0,
+    ) -> List[float]:
+        """Returns symmetric square-grasp servo angles (base and optional +90 deg) clear of travel/CAD/servo bounds."""
+        a0 = round(float(base_servo_angle_deg), 1)
+        candidates = [a0]
+        a1 = round(a0 + 90.0, 1)
+        max_logical = min(
+            float(servo_max_logical_deg),
+            180.0 - max(0.0, float(servo_zero_offset_deg)),
+        )
+        if (
+            a1 <= max_logical
+            and not (grip_my_mm < 22.0 and a1 >= 145.0)
+            and not (grip_my_mm > 112.0 and 90.0 <= a1 <= 125.0)
+        ):
+            candidates.append(a1)
+        return candidates
+
+    @classmethod
+    def _candidate_pick_angles_for_block(
+        cls,
+        block: BlockRecord,
+        plate_yaw_deg: float = 0.0,
+        servo_zero_offset_deg: float = 6.0,
+        servo_max_logical_deg: float = 90.0,
+    ) -> List[float]:
+        eff_yaw = plate_yaw_deg if abs(plate_yaw_deg) >= 0.5 else 0.0
+        a0 = round((block.angle_deg + eff_yaw) % 90.0, 1)
+        if a0 >= 89.0:
+            a0 = 0.0
+        est_my = max(0.0, float(block.y_mm) - 8.8)
+        return cls.valid_pick_servo_angles(
+            a0, est_my, servo_zero_offset_deg, servo_max_logical_deg
+        )
+
+    @staticmethod
+    def _effective_dest_zone(
+        block: BlockRecord,
+        stack_zones_mm: Dict[str, Tuple[float, float, float]],
+        default_non_rgb: str,
+    ) -> str:
+        if block.mass_class == "aluminum" and "aluminum" in stack_zones_mm:
+            return "aluminum"
+        return block.color if block.color in stack_zones_mm else default_non_rgb
+
+    @classmethod
+    def solenoid_box_clearance_mm(
+        cls,
+        ee_x_mm: float,
+        ee_y_mm: float,
+        angle_deg: float,
+        bx0: float,
+        bx1: float,
+        by0: float,
+        by1: float,
+    ) -> float:
+        """Exact min 2D distance (mm) from rotated solenoid OBB (phi = 45 + angle_deg) to AABB."""
+        phi = math.radians(45.0 + float(angle_deg))
+        ux, uy = math.cos(phi), math.sin(phi)
+        vx, vy = -uy, ux
+        uc = 0.5 * (cls._SOLENOID_U_MIN_MM + cls._SOLENOID_U_MAX_MM)
+        uh = 0.5 * (cls._SOLENOID_U_MAX_MM - cls._SOLENOID_U_MIN_MM)
+        vh = cls._SOLENOID_V_HALF_MM
+        ocx = float(ee_x_mm) + uc * ux
+        ocy = float(ee_y_mm) + uc * uy
+
+        acx, acy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+        ahx, ahy = 0.5 * (bx1 - bx0), 0.5 * (by1 - by0)
+        dx, dy = ocx - acx, ocy - acy
+        separated = False
+        for ax, ay in ((1.0, 0.0), (0.0, 1.0), (ux, uy), (vx, vy)):
+            proj_c = abs(dx * ax + dy * ay)
+            proj_a = ahx * abs(ax) + ahy * abs(ay)
+            proj_o = uh * abs(ux * ax + uy * ay) + vh * abs(vx * ax + vy * ay)
+            if proj_c > proj_a + proj_o:
+                separated = True
+                break
+        if not separated:
+            return 0.0
+
+        obb_pts = [
+            (ocx + su * uh * ux + sv * vh * vx, ocy + su * uh * uy + sv * vh * vy)
+            for su, sv in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+        ]
+        aabb_pts = ((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1))
+
+        best = 1e9
+        for px, py in obb_pts:
+            ex = max(0.0, bx0 - px, px - bx1)
+            ey = max(0.0, by0 - py, py - by1)
+            d = math.hypot(ex, ey)
+            if d < best:
+                best = d
+        for px, py in aabb_pts:
+            for k in range(4):
+                x1, y1 = obb_pts[k]
+                x2, y2 = obb_pts[(k + 1) % 4]
+                sx, sy = x2 - x1, y2 - y1
+                l2 = sx * sx + sy * sy
+                t = 0.0 if l2 == 0.0 else max(0.0, min(1.0, ((px - x1) * sx + (py - y1) * sy) / l2))
+                d = math.hypot(px - (x1 + t * sx), py - (y1 + t * sy))
+                if d < best:
+                    best = d
+        return best
 
     @staticmethod
     def _surface_z_up_at(
@@ -712,12 +827,14 @@ class WorldCatalogAndPlanner:
                 return az
         return course_elevation_mm
 
-    @staticmethod
+    @classmethod
     def _min_cad_z0_over_zone(
+        cls,
         ee_x_mm: float,
         ee_y_mm: float,
         zone_x_mm: float,
         zone_y_mm: float,
+        ee_angle_deg: Optional[float] = 0.0,
     ) -> Optional[float]:
         """
         Returns the lowest CAD stage Z_up (at motor Z_down=0) overlapping the 20x20 mm
@@ -747,6 +864,11 @@ class WorldCatalogAndPlanner:
         # 5. eeStage radial body guard (prevents picking blocks tightly adjacent to existing stack)
         if math.hypot(ee_x_mm - zone_x_mm, ee_y_mm - zone_y_mm) < 33.0:
             _upd(92.7)
+        # 6. Directional protruding solenoid + open plunger tail along 45 + ee_angle_deg
+        if ee_angle_deg is not None and cls.solenoid_box_clearance_mm(
+            ee_x_mm, ee_y_mm, ee_angle_deg, bx0, bx1, by0, by1
+        ) < cls._SOLENOID_PAD_MM:
+            _upd(cls._SOLENOID_Z0_MM)
 
         return z0
 
@@ -759,9 +881,12 @@ class WorldCatalogAndPlanner:
         zone_y_mm: float,
         zone_z_up_mm: float,
         clearance_margin_mm: float = _CAD_CLEARANCE_MARGIN_MM,
+        ee_angle_deg: Optional[float] = 0.0,
     ) -> int:
         """Maximum cube count allowed on `zone` without colliding with an action at (ee_x, ee_y, z_down)."""
-        z0 = self._min_cad_z0_over_zone(ee_x_mm, ee_y_mm, zone_x_mm, zone_y_mm)
+        z0 = self._min_cad_z0_over_zone(
+            ee_x_mm, ee_y_mm, zone_x_mm, zone_y_mm, ee_angle_deg=ee_angle_deg
+        )
         if z0 is None:
             return 99
         avail_mm = z0 - (z_down_mm + self._CAD_PRESS_OVERTRAVEL_MM) - clearance_margin_mm - zone_z_up_mm
@@ -776,6 +901,7 @@ class WorldCatalogAndPlanner:
         stack_counts: Optional[Dict[str, int]] = None,
         ignore_zone: Optional[str] = None,
         clearance_margin_mm: float = _CAD_CLEARANCE_MARGIN_MM,
+        ee_angle_deg: Optional[float] = 0.0,
     ) -> bool:
         """Checks whether an EE action at (ee_x, ee_y, z_down) clears all existing zone stacks."""
         counts = self.stack_counts if stack_counts is None else stack_counts
@@ -791,6 +917,7 @@ class WorldCatalogAndPlanner:
                 zy,
                 zz,
                 clearance_margin_mm=clearance_margin_mm,
+                ee_angle_deg=ee_angle_deg,
             )
             if cnt > max_cnt:
                 return False
@@ -824,12 +951,15 @@ class WorldCatalogAndPlanner:
         deferred_block_ids: Optional[Set[int]] = None,
         boom_x_min_offset_mm: float = -64.0,
         boom_x_max_offset_mm: float = -33.0,
-        base_plate_z_down_mm: float = 76.71,
+        base_plate_z_down_mm: float = 75.45,
         course_elevation_mm: float = 6.35,
         aluminum_platform_size_mm: float = 76.2,
         z_hover_mm: float = 25.0,
         clearance_margin_mm: float = _CAD_CLEARANCE_MARGIN_MM,
         beam_width: int = 24,
+        plate_yaw_deg: float = 0.0,
+        servo_zero_offset_deg: float = 6.0,
+        servo_max_logical_deg: float = 90.0,
     ) -> List[BlockRecord]:
         """
         Precomputes a collision-free, minimum-cost 3D (XY + Z) pick-and-stack sequence
@@ -879,7 +1009,13 @@ class WorldCatalogAndPlanner:
 
         default_non_rgb = "aluminum" if "aluminum" in zk_idx else zone_keys[0]
         b_xy = [(b.x_mm, b.y_mm) for b in candidates]
-        b_dest = [zk_idx[b.color if b.color in zk_idx else default_non_rgb] for b in candidates]
+        b_dest = [zk_idx[self._effective_dest_zone(b, zones, default_non_rgb)] for b in candidates]
+        b_pick_angles = [
+            self._candidate_pick_angles_for_block(
+                b, plate_yaw_deg, servo_zero_offset_deg, servo_max_logical_deg
+            )
+            for b in candidates
+        ]
         b_pz = [
             max(
                 0.0,
@@ -919,22 +1055,33 @@ class WorldCatalogAndPlanner:
                     close_nb[i] |= 1 << j
                     close_nb[j] |= 1 << i
 
-        # Precompute integer CAD safety tables
-        pick_max = [
-            tuple(
-                self.max_safe_stack_count_for_pose(
-                    b_xy[i][0],
-                    b_xy[i][1],
-                    b_pz[i],
-                    z_coords[zi][0],
-                    z_coords[zi][1],
-                    z_coords[zi][2],
-                    clearance_margin_mm=clearance_margin_mm,
+        # Precompute integer CAD safety tables across valid symmetric pick angles (0/base and +90 deg)
+        pick_max_by_angle = [
+            [
+                tuple(
+                    self.max_safe_stack_count_for_pose(
+                        b_xy[i][0],
+                        b_xy[i][1],
+                        b_pz[i],
+                        z_coords[zi][0],
+                        z_coords[zi][1],
+                        z_coords[zi][2],
+                        clearance_margin_mm=clearance_margin_mm,
+                        ee_angle_deg=ang,
+                    )
+                    for zi in range(nz)
                 )
-                for zi in range(nz)
-            )
+                for ang in b_pick_angles[i]
+            ]
             for i in range(n)
         ]
+
+        def _pick_safe_for_counts(idx: int, counts_vec: Tuple[int, ...]) -> bool:
+            return any(
+                all(counts_vec[zi] <= pm[zi] for zi in range(nz))
+                for pm in pick_max_by_angle[idx]
+            )
+
         drop_z_table = [
             [
                 max(0.0, (base_plate_z_down_mm - z_coords[zi][2]) - layer * self.block_height_mm)
@@ -955,6 +1102,7 @@ class WorldCatalogAndPlanner:
                         z_coords[ozi][1],
                         z_coords[ozi][2],
                         clearance_margin_mm=clearance_margin_mm,
+                        ee_angle_deg=0.0,
                     )
                     for ozi in range(nz)
                 )
@@ -963,24 +1111,51 @@ class WorldCatalogAndPlanner:
             for zi in range(nz)
         ]
 
-        is_boom_shadowed = [any(pick_max[i][zi] < 3 for zi in range(nz)) for i in range(n)]
+        shadow_probe = tuple(3 for _ in range(nz))
+        is_boom_shadowed = [not _pick_safe_for_counts(i, shadow_probe) for i in range(n)]
 
         full_mask = (1 << n) - 1
+        alum_zi = zk_idx.get("aluminum")
+        blue_zi = zk_idx.get("blue")
+        alum_max_blue = (
+            drop_max[alum_zi][0][blue_zi]
+            if (alum_zi is not None and blue_zi is not None)
+            else 99
+        )
+        non_blue_mask = (
+            sum(1 << j for j in range(n) if b_dest[j] != blue_zi)
+            if blue_zi is not None
+            else 0
+        )
+        blue_mask = (
+            sum(1 << j for j in range(n) if b_dest[j] == blue_zi)
+            if blue_zi is not None
+            else 0
+        )
+        will_reach_3_blue = (
+            blue_zi is not None
+            and alum_zi is not None
+            and (init_counts[blue_zi] + bin(blue_mask).count("1")) > alum_max_blue
+        )
 
         # Hard step-0 enforcement for priority_block_id / deferred_block_ids:
-        # 1) Never pick a deferred (just-staged) block on Step 0 when non-deferred safe candidates exist.
-        # 2) Trace transitive zone blockers from priority_block_id so if the priority blocker's own
-        #    destination is blocked by an unblocked block, Step 0 clears the unblocked blocker first
-        #    instead of forcing a chain-staging move.
-        safe_step0 = [
-            i for i in range(n) if all(init_counts[zi] <= pick_max[i][zi] for zi in range(nz))
-        ]
+        # 1) Never pick a deferred (blocker-waiting) block on Step 0 when non-deferred safe candidates exist.
+        # 2) Trace transitive zone blockers from priority_block_id; prefer unblocked chain blockers,
+        #    falling back to CAD-safe chain blockers (or relaxed 1mm clearance) to break mutual cycles.
+        safe_step0 = [i for i in range(n) if _pick_safe_for_counts(i, init_counts)]
         non_def_safe = [i for i in safe_step0 if candidates[i].id not in deferred]
         step0_pool = non_def_safe if non_def_safe else safe_step0
 
         def _is_unblocked_at_step0(idx: int) -> bool:
             di0 = b_dest[idx]
             if obs_mask[di0] & (full_mask ^ (1 << idx)):
+                return False
+            if (
+                will_reach_3_blue
+                and di0 == blue_zi
+                and ((full_mask ^ (1 << idx)) & non_blue_mask) != 0
+                and ((init_counts[blue_zi] + 1) > alum_max_blue or (full_mask & blue_mask) == (1 << idx))
+            ):
                 return False
             dm0 = drop_max[di0][init_counts[di0]]
             return all(init_counts[zi] <= dm0[zi] for zi in range(nz))
@@ -1007,6 +1182,37 @@ class WorldCatalogAndPlanner:
                 if unblocked_chain:
                     step0_allowed = set(unblocked_chain)
                     priority_bonus_ids = {candidates[i].id for i in unblocked_chain}
+                else:
+                    safe_chain = [i for i in step0_pool if i in prio_chain]
+                    if safe_chain:
+                        step0_allowed = set(safe_chain)
+                        priority_bonus_ids = {candidates[i].id for i in safe_chain}
+                    else:
+                        relaxed_chain = [
+                            i
+                            for i in prio_chain
+                            if candidates[i].id not in deferred
+                            and any(
+                                self.is_pose_boom_safe(
+                                    b_xy[i][0],
+                                    b_xy[i][1],
+                                    b_pz[i],
+                                    zones,
+                                    clearance_margin_mm=1.0,
+                                    ee_angle_deg=ang,
+                                )
+                                for ang in b_pick_angles[i]
+                            )
+                        ]
+                        if relaxed_chain:
+                            step0_allowed = set(relaxed_chain)
+                            priority_bonus_ids = {candidates[i].id for i in relaxed_chain}
+                        else:
+                            forced_chain = [
+                                i for i in prio_chain if candidates[i].id not in deferred
+                            ] or [id_to_idx[priority_block_id]]
+                            step0_allowed = set(forced_chain)
+                            priority_bonus_ids = {candidates[i].id for i in forced_chain}
         if step0_allowed is None and non_def_safe and deferred:
             step0_allowed = set(non_def_safe)
 
@@ -1027,17 +1233,22 @@ class WorldCatalogAndPlanner:
                     if not (rem_mask & bit):
                         continue
 
-                    pick_safe = True
-                    for zi in range(nz):
-                        if counts[zi] > pick_max[i][zi]:
-                            pick_safe = False
-                            break
-                    if not pick_safe:
-                        continue
+                    if not (step == 0 and step0_allowed is not None and i in step0_allowed):
+                        if not _pick_safe_for_counts(i, counts):
+                            continue
 
                     di = b_dest[i]
                     other_rem = rem_mask ^ bit
                     dest_blocked = bool(obs_mask[di] & other_rem)
+                    is_reserved_blue = (
+                        will_reach_3_blue
+                        and di == blue_zi
+                        and (other_rem & non_blue_mask) != 0
+                        and (
+                            (counts[blue_zi] + 1) > alum_max_blue
+                            or (rem_mask & blue_mask) == bit
+                        )
+                    )
 
                     can_stack_now = not dest_blocked
                     layer = counts[di]
@@ -1055,7 +1266,7 @@ class WorldCatalogAndPlanner:
                         needed_zones = 0
                         for j in range(n):
                             if other_rem & (1 << j):
-                                if new_c > pick_max[j][di]:
+                                if not _pick_safe_for_counts(j, candidate_counts):
                                     can_stack_now = False
                                     break
                                 needed_zones |= 1 << b_dest[j]
@@ -1065,6 +1276,8 @@ class WorldCatalogAndPlanner:
                                     if new_c > drop_max[zi][candidate_counts[zi]][di]:
                                         can_stack_now = False
                                         break
+                        if is_reserved_blue:
+                            can_stack_now = False
                     else:
                         candidate_counts = counts
 
@@ -1079,7 +1292,10 @@ class WorldCatalogAndPlanner:
                         next_counts = counts
                         drop_z = b_pz[i]
                         end_x, end_y = b_xy[i]
-                        step_pen = 5000.0 if (is_any_blocker[i] or is_boom_shadowed[i]) else 50000.0
+                        if is_reserved_blue and not is_any_blocker[i]:
+                            step_pen = 200000.0
+                        else:
+                            step_pen = 5000.0 if (is_any_blocker[i] or is_boom_shadowed[i]) else 50000.0
                         dedup_zi = -1
 
                     next_tz = self._predict_transit_z_down(
@@ -1167,16 +1383,20 @@ class WorldCatalogAndPlanner:
         exclude_block_id: Optional[int] = None,
         boom_x_min_offset_mm: float = -64.0,
         boom_x_max_offset_mm: float = -33.0,
-        base_plate_z_down_mm: float = 76.71,
+        base_plate_z_down_mm: float = 75.45,
         course_elevation_mm: float = 6.35,
         aluminum_platform_size_mm: float = 76.2,
         clearance_margin_mm: float = _CAD_CLEARANCE_MARGIN_MM,
+        plate_yaw_deg: float = 0.0,
+        servo_zero_offset_deg: float = 6.0,
+        servo_max_logical_deg: float = 90.0,
     ) -> Optional[BlockRecord]:
         """
         Defense-in-depth CAD boom check: if committing onto `zone_key` would cause any
         remaining unstacked block's pick OR its next nominal stack-layer drop to collide
         with the gantry's moving CAD structures (zStage boom/rail, yStage clamp/arm/cam,
-        eeStage body), returns the highest-priority conflicting unstacked block, else None.
+        eeStage body, or protruding solenoid), returns the highest-priority conflicting
+        unstacked block, else None.
         """
         del boom_x_min_offset_mm, boom_x_max_offset_mm
         if zone_key not in stack_zones_mm:
@@ -1184,10 +1404,28 @@ class WorldCatalogAndPlanner:
 
         hypothetical_counts = dict(self.stack_counts)
         hypothetical_counts[zone_key] = hypothetical_counts.get(zone_key, 0) + 1
+        zx, zy, zz = stack_zones_mm[zone_key]
+        new_count = hypothetical_counts[zone_key]
 
         sorted_zones = sorted(stack_zones_mm.items(), key=lambda kv: -kv[1][0])
         zone_rank: Dict[str, int] = {zk: idx for idx, (zk, _coords) in enumerate(sorted_zones)}
         default_non_rgb = "aluminum" if "aluminum" in stack_zones_mm else sorted_zones[0][0]
+        reserve_blue_for_alum = (
+            zone_key == "blue"
+            and "aluminum" in stack_zones_mm
+            and self.stack_counts.get("aluminum", 0) == 0
+            and new_count
+            > self.max_safe_stack_count_for_pose(
+                stack_zones_mm["aluminum"][0],
+                stack_zones_mm["aluminum"][1],
+                max(0.0, base_plate_z_down_mm - stack_zones_mm["aluminum"][2]),
+                zx,
+                zy,
+                zz,
+                clearance_margin_mm=clearance_margin_mm,
+                ee_angle_deg=0.0,
+            )
+        )
 
         hazards: List[Tuple[int, int, int, BlockRecord]] = []
         for other in self.blocks:
@@ -1205,27 +1443,69 @@ class WorldCatalogAndPlanner:
                     aluminum_platform_size_mm=aluminum_platform_size_mm,
                 ),
             )
-            pick_bad = not self.is_pose_boom_safe(
-                other.x_mm,
-                other.y_mm,
-                pick_z,
-                stack_zones_mm,
-                stack_counts=hypothetical_counts,
-                clearance_margin_mm=clearance_margin_mm,
+            pick_angles = self._candidate_pick_angles_for_block(
+                other, plate_yaw_deg, servo_zero_offset_deg, servo_max_logical_deg
             )
+            pick_safe_before = any(
+                self.is_pose_boom_safe(
+                    other.x_mm,
+                    other.y_mm,
+                    pick_z,
+                    stack_zones_mm,
+                    stack_counts=self.stack_counts,
+                    clearance_margin_mm=clearance_margin_mm,
+                    ee_angle_deg=ang,
+                )
+                for ang in pick_angles
+            )
+            if pick_safe_before:
+                pick_bad = not any(
+                    self.is_pose_boom_safe(
+                        other.x_mm,
+                        other.y_mm,
+                        pick_z,
+                        stack_zones_mm,
+                        stack_counts=hypothetical_counts,
+                        clearance_margin_mm=clearance_margin_mm,
+                        ee_angle_deg=ang,
+                    )
+                    for ang in pick_angles
+                )
+            else:
+                # Already shadowed by another existing stack (e.g. during recovery); only flag if
+                # adding onto `zone_key` itself violates clearance for `other`.
+                pick_bad = all(
+                    new_count
+                    > self.max_safe_stack_count_for_pose(
+                        other.x_mm,
+                        other.y_mm,
+                        pick_z,
+                        zx,
+                        zy,
+                        zz,
+                        clearance_margin_mm=clearance_margin_mm,
+                        ee_angle_deg=ang,
+                    )
+                    for ang in pick_angles
+                )
 
-            dz = other.color if other.color in stack_zones_mm else default_non_rgb
+            dz = self._effective_dest_zone(other, stack_zones_mm, default_non_rgb)
             nxt_layer = hypothetical_counts.get(dz, 0)
             dzx, dzy, dzz = stack_zones_mm[dz]
             nxt_drop_z = max(0.0, (base_plate_z_down_mm - dzz) - nxt_layer * self.block_height_mm)
-            drop_bad = (dz != zone_key) and not self.is_pose_boom_safe(
-                dzx,
-                dzy,
-                nxt_drop_z,
-                stack_zones_mm,
-                stack_counts=hypothetical_counts,
-                ignore_zone=dz,
-                clearance_margin_mm=clearance_margin_mm,
+            drop_bad = (dz != zone_key) and (
+                reserve_blue_for_alum
+                or new_count
+                > self.max_safe_stack_count_for_pose(
+                    dzx,
+                    dzy,
+                    nxt_drop_z,
+                    zx,
+                    zy,
+                    zz,
+                    clearance_margin_mm=clearance_margin_mm,
+                    ee_angle_deg=0.0,
+                )
             )
 
             if pick_bad or drop_bad:
@@ -1268,6 +1548,7 @@ class WorldCatalogAndPlanner:
         travel_y_mm: float = 128.0,
         min_safe_y_mm: float = 10.0,
         aluminum_platform_size_mm: float = 76.2,
+        base_plate_z_down_mm: float = 75.45,
     ) -> Optional[Tuple[float, float]]:
         """Finds a clear intermediate staging spot reachable by both camera and gripper,
         strictly outside every laydown zone's 38.0 mm obstruction radius so staged blocks
@@ -1363,22 +1644,29 @@ class WorldCatalogAndPlanner:
                         course_elevation_mm=6.35,
                         aluminum_platform_size_mm=aluminum_platform_size_mm,
                     )
-                    pick_z_down = max(0.0, 76.71 - surface_z)
+                    pick_z_down = max(0.0, base_plate_z_down_mm - surface_z)
+                    if not self.is_pose_boom_safe(
+                        px, py, pick_z_down, stack_zones_mm, ee_angle_deg=0.0
+                    ):
+                        continue
                     min_safe = min(
                         (
                             self.max_safe_stack_count_for_pose(
-                                px, py, pick_z_down, zx, zy, zz
+                                px, py, pick_z_down, zx, zy, zz, ee_angle_deg=0.0
                             )
                             for zx, zy, zz in stack_zones_mm.values()
                         ),
                         default=99,
                     )
                     shadow_pen = 0.0
-                    if min_safe < 2:
-                        shadow_pen = 45.0
+                    if min_safe < 1:
+                        shadow_pen = 220.0
+                    elif min_safe < 2:
+                        shadow_pen = 100.0
                     elif min_safe < 3:
-                        shadow_pen = 20.0
-                    score = min(min_obs, 70.0) - 0.15 * dist_ref - shadow_pen
+                        shadow_pen = 35.0
+                    low_x_pen = 40.0 if (kinematics is not None and grip_mx < 20.0) else 0.0
+                    score = min(min_obs, 70.0) - 0.15 * dist_ref - shadow_pen - low_x_pen
                     if best_score is None or score > best_score:
                         best_score = score
                         best_pt = (px, py)

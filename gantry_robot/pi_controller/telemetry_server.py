@@ -31,11 +31,13 @@ class TelemetryServer:
         port: int = 8765,
         command_callback: Optional[Callable[[str, dict], None]] = None,
         report_recorder: Optional[Any] = None,
+        validation_store: Optional[Any] = None,
     ):
         self.host = host
         self.port = port
         self.command_callback = command_callback
         self.report_recorder = report_recorder
+        self.validation_store = validation_store
 
         self._clients: Set[asyncio.StreamWriter] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -170,6 +172,7 @@ class TelemetryServer:
             return
 
         req_parts = lines[0].split(" ")
+        method = req_parts[0].upper() if req_parts else "GET"
         path = req_parts[1] if len(req_parts) > 1 else "/"
 
         headers: Dict[str, str] = {}
@@ -195,13 +198,66 @@ class TelemetryServer:
             await self._handle_websocket_client(reader, writer)
             return
 
-        # Otherwise serve static HTTP files for pc_dashboard
-        await self._handle_http_request(path, writer, headers)
+        body_bytes = b""
+        if method in ("POST", "PUT"):
+            try:
+                content_len = min(1024 * 1024, max(0, int(headers.get("content-length", "0"))))
+            except ValueError:
+                content_len = 0
+            if content_len > 0:
+                try:
+                    body_bytes = await reader.readexactly(content_len)
+                except Exception:
+                    writer.close()
+                    return
+
+        # Otherwise serve static HTTP files & REST API for pc_dashboard
+        await self._handle_http_request(path, writer, headers, method=method, body_bytes=body_bytes)
+
+    async def _send_http_bytes(
+        self,
+        writer: asyncio.StreamWriter,
+        body: bytes,
+        ctype: str = "application/json",
+        status: str = "200 OK",
+        extra_headers: str = "Access-Control-Allow-Origin: *\r\n",
+    ) -> None:
+        resp = (
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"{extra_headers}"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(resp)
+        chunk_size = 65536
+        for off in range(0, len(body), chunk_size):
+            writer.write(body[off : off + chunk_size])
+            await writer.drain()
+        writer.close()
 
     async def _handle_http_request(
-        self, path: str, writer: asyncio.StreamWriter, headers: Optional[Dict[str, str]] = None
+        self,
+        path: str,
+        writer: asyncio.StreamWriter,
+        headers: Optional[Dict[str, str]] = None,
+        method: str = "GET",
+        body_bytes: bytes = b"",
     ) -> None:
         clean_path = path.split("?", 1)[0]
+        if method == "OPTIONS":
+            resp = (
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+            return
         mime_map = {
             ".html": "text/html; charset=utf-8",
             ".css": "text/css; charset=utf-8",
@@ -283,7 +339,30 @@ class TelemetryServer:
             writer.close()
             return
         elif clean_path.startswith("/api/reports/"):
-            sub = clean_path[len("/api/reports/"):]
+            sub = clean_path[len("/api/reports/"):].strip("/")
+            is_delete_req = method == "DELETE" or (method == "POST" and sub.endswith("/delete"))
+            if is_delete_req:
+                run_id = sub[:-len("/delete")] if sub.endswith("/delete") else sub
+                if not run_id or "/" in run_id or not self.report_recorder:
+                    await self._send_http_bytes(writer, b"Report Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                try:
+                    ok = self.report_recorder.delete_report(run_id)
+                except RuntimeError as exc:
+                    if "ACTIVE_RUN" in str(exc):
+                        await self._send_http_bytes(
+                            writer,
+                            json.dumps({"ok": False, "error": "Cannot delete an active run."}).encode("utf-8"),
+                            status="409 Conflict",
+                        )
+                        return
+                    raise
+                if not ok:
+                    await self._send_http_bytes(writer, b"Report Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(writer, json.dumps({"ok": True, "deleted": run_id}).encode("utf-8"))
+                return
+
             is_download = sub.endswith("/download")
             is_md = sub.endswith("/md")
             run_id = sub.replace("/download", "").replace("/md", "")
@@ -320,6 +399,121 @@ class TelemetryServer:
             writer.write(resp)
             await writer.drain()
             writer.close()
+            return
+        elif clean_path == "/api/validation/suites":
+            suites = self.validation_store.list_suites() if self.validation_store else []
+            await self._send_http_bytes(writer, json.dumps(suites).encode("utf-8"))
+            return
+        elif clean_path.startswith("/api/validation/suites/"):
+            if not self.validation_store:
+                await self._send_http_bytes(writer, b"Not Found", ctype="text/plain", status="404 Not Found")
+                return
+            parts = [p for p in clean_path[len("/api/validation/suites/"):].split("/") if p]
+            if not parts:
+                await self._send_http_bytes(writer, b"Not Found", ctype="text/plain", status="404 Not Found")
+                return
+            suite_id = parts[0]
+            is_suite_delete = (
+                (len(parts) == 1 and method == "DELETE")
+                or (len(parts) == 2 and parts[1] == "delete" and method == "POST")
+            )
+            if is_suite_delete:
+                val_live = (self._latest_payload.get("validation") or {}) if isinstance(self._latest_payload, dict) else {}
+                if val_live.get("running") and val_live.get("suite_id") == suite_id:
+                    await self._send_http_bytes(
+                        writer,
+                        json.dumps({"ok": False, "error": "Cannot delete a running validation suite."}).encode("utf-8"),
+                        status="409 Conflict",
+                    )
+                    return
+                if not self.validation_store.delete_suite(suite_id):
+                    await self._send_http_bytes(writer, b"Suite Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(writer, json.dumps({"ok": True, "deleted": suite_id}).encode("utf-8"))
+                return
+            if len(parts) == 1:
+                suite = self.validation_store.get_suite(suite_id)
+                if suite is None:
+                    await self._send_http_bytes(writer, b"Suite Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(writer, json.dumps(suite).encode("utf-8"))
+                return
+            if len(parts) == 2 and parts[1] == "download":
+                fpath = self.validation_store.get_suite_file(suite_id, "suite_summary.json")
+                if fpath is None:
+                    await self._send_http_bytes(writer, b"Suite Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(
+                    writer,
+                    fpath.read_bytes(),
+                    ctype="application/json",
+                    extra_headers=f"Access-Control-Allow-Origin: *\r\nContent-Disposition: attachment; filename=\"{suite_id}.json\"\r\n",
+                )
+                return
+            if len(parts) == 2 and parts[1] == "md":
+                fpath = self.validation_store.get_suite_file(suite_id, "suite_summary.md")
+                if fpath is None:
+                    await self._send_http_bytes(writer, b"Suite Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(writer, fpath.read_bytes(), ctype="text/markdown; charset=utf-8")
+                return
+            if len(parts) == 3 and parts[1] == "csv" and parts[2] in ("cubes", "trials"):
+                fname = "cubes.csv" if parts[2] == "cubes" else "trials.csv"
+                fpath = self.validation_store.get_suite_file(suite_id, fname)
+                if fpath is None:
+                    await self._send_http_bytes(writer, b"CSV Not Found", ctype="text/plain", status="404 Not Found")
+                    return
+                await self._send_http_bytes(
+                    writer,
+                    fpath.read_bytes(),
+                    ctype="text/csv; charset=utf-8",
+                    extra_headers=f"Access-Control-Allow-Origin: *\r\nContent-Disposition: attachment; filename=\"{suite_id}_{fname}\"\r\n",
+                )
+                return
+            if len(parts) >= 3 and parts[1] == "trials":
+                try:
+                    tnum = int(parts[2])
+                except ValueError:
+                    await self._send_http_bytes(writer, b"Invalid trial number", ctype="text/plain", status="400 Bad Request")
+                    return
+                if len(parts) == 3:
+                    trial = self.validation_store.get_trial(suite_id, tnum)
+                    if trial is None:
+                        await self._send_http_bytes(writer, b"Trial Not Found", ctype="text/plain", status="404 Not Found")
+                        return
+                    await self._send_http_bytes(writer, json.dumps(trial).encode("utf-8"))
+                    return
+                if len(parts) == 5 and parts[3] == "image":
+                    ipath = self.validation_store.get_trial_image_path(suite_id, tnum, parts[4])
+                    if ipath is None:
+                        await self._send_http_bytes(writer, b"Image Not Found", ctype="text/plain", status="404 Not Found")
+                        return
+                    await self._send_http_bytes(
+                        writer,
+                        ipath.read_bytes(),
+                        ctype="image/jpeg",
+                        extra_headers="Access-Control-Allow-Origin: *\r\nCache-Control: public, max-age=300\r\n",
+                    )
+                    return
+                if len(parts) == 4 and parts[3] == "review" and method == "POST":
+                    try:
+                        payload = json.loads(body_bytes.decode("utf-8") or "{}")
+                    except Exception:
+                        await self._send_http_bytes(writer, b"Invalid JSON", ctype="text/plain", status="400 Bad Request")
+                        return
+                    review = self.validation_store.save_human_review(
+                        suite_id,
+                        tnum,
+                        verified=bool(payload.get("verified", True)),
+                        verdict=str(payload.get("verdict", "confirmed_accurate")),
+                        notes=str(payload.get("notes", "")),
+                    )
+                    if review is None:
+                        await self._send_http_bytes(writer, b"Trial Not Found", ctype="text/plain", status="404 Not Found")
+                        return
+                    await self._send_http_bytes(writer, json.dumps({"ok": True, "human_review": review}).encode("utf-8"))
+                    return
+            await self._send_http_bytes(writer, b"Not Found", ctype="text/plain", status="404 Not Found")
             return
         else:
             writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
