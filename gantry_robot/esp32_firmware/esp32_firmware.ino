@@ -102,10 +102,10 @@ const float DEFAULT_HOME_SPEED_XZ = 800.0f;   // 16.0 mm/s @ 2x (calibrated for 
 
 const float DEFAULT_MAX_SPEED_Y   = 5200.0f;  // 130.0 mm/s on 40mm/rev GT2 20T belt @ 8x (40.0 steps/mm)
 const float DEFAULT_ACCEL_Y       = 14400.0f; // 360.0 mm/s^2 peak S-curve accel @ 8x
-const float DEFAULT_HOME_SPEED_Y  = 2000.0f;  // 50.0 mm/s (1.25 rev/s) @ 8x in native StealthChop2
+const float DEFAULT_HOME_SPEED_Y  = 2800.0f;  // 70.0 mm/s (1.75 rev/s) @ 8x in native StealthChop2
 
 const int   DEFAULT_HOME_SENS     = 60;      // Homing sensitivity threshold for X and Z lead screws (SGTHRS=60)
-const int   DEFAULT_HOME_SENS_Y   = 45;      // Calibrated Y StallGuard4 threshold @ 2000 steps/s (triggers <= 90; cruise avg ~127, max ~148)
+const int   DEFAULT_HOME_SENS_Y   = 56;      // Calibrated Y StallGuard4 threshold @ 2800 steps/s (triggers <= 112; cruise avg ~169, max ~194, premature ceiling hs=65)
 
 // X: Lead screw 8.0 mm/rev @ 8x microsteps -> 200.0 microsteps/mm.
 // Z: Lead screw 8.0 mm/rev @ 2x microsteps -> 50.0 microsteps/mm.
@@ -170,7 +170,7 @@ const float TRAVEL_Z_MM = 76.7f;
 
 // Safe pull-away distances before homing so axes against bumpers have runway to accelerate
 const float HOME_BACKOFF_MM_XZ = 5.0f;
-const float HOME_BACKOFF_MM_Y  = 20.0f;
+const float HOME_BACKOFF_MM_Y  = 25.0f;
 const unsigned long HOME_PRE_SETTLE_MS = 50;
 
 // Per-axis cap applied to MOVE feedrates (microsteps/s) so each axis stays inside its verified
