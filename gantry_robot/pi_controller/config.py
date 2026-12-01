@@ -173,9 +173,9 @@ class GantryConfig:
     # Measured Z-tilt (+0.0207 mm/mmZ X, +0.0387 mm/mmZ Y) + Z=25 staged-block repicks (-1.815 X, -0.770 Y),
     # empirical -2.0 mm X laydown trim (-4.38 -> -2.38 X), +1.0 mm +X trim (-2.38 -> -3.38 X),
     # plus final +1.0 mm +X EE trim (-3.38 -> -4.38 X) and -1.0 mm -X Z-tilt trim (-4.38 -> -3.38 X),
-    # plus final -1.0 mm -X / -1.0 mm -Y trim (-3.38 -> -2.38 X, -44.36 -> -43.36 Y).
-    camera_to_gripper_offset_x_mm: float = -2.38
-    camera_to_gripper_offset_y_mm: float = -43.36
+    # plus final -0.5 mm -X / -0.5 mm -Y trim (-3.38 -> -2.88 X, -44.36 -> -43.86 Y).
+    camera_to_gripper_offset_x_mm: float = -2.88
+    camera_to_gripper_offset_y_mm: float = -43.86
     cam_tilt_x_mm_per_mm_z: float = 0.0207
     cam_tilt_y_mm_per_mm_z: float = 0.0387
 
