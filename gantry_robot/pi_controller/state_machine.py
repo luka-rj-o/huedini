@@ -916,6 +916,10 @@ class GantryStateMachine:
         self.kinematics.cam_origin_y_mm = self.config.nominal_cam_origin_y_mm
         self.kinematics.cam_skew_deg = self.config.default_cam_skew_deg
         self.kinematics.cam_motor_skew_deg = self.config.default_cam_skew_deg
+        self.kinematics.cam_tilt_x_mm_per_mm_z = self.kinematics.nominal_cam_tilt_x_mm_per_mm_z
+        self.kinematics.cam_tilt_y_mm_per_mm_z = self.kinematics.nominal_cam_tilt_y_mm_per_mm_z
+        self.kinematics.offset_x_mm = self.kinematics.nominal_offset_x_mm
+        self.kinematics.offset_y_mm = self.kinematics.nominal_offset_y_mm
         self.kinematics.plate_yaw_deg = 0.0
         self.kinematics.drift_x_mm = 0.0
         self.kinematics.drift_y_mm = 0.0
@@ -927,6 +931,8 @@ class GantryStateMachine:
         self.kinematics.calibrated = False
 
         z_scan = self.config.z_scan_mm
+        z_tilt_mm = 30.0
+        z_tilt_pairs: List[Tuple[int, float, float, float, float, float, float, float]] = []
         corner_wps = dict(getattr(self.config, "calibration_corner_waypoints_mm", {}))
         if not corner_wps:
             corner_wps = {1: (self.config.fiducial_base_x_mm, self.config.fiducial_base_y_mm)}
@@ -949,6 +955,21 @@ class GantryStateMachine:
         for m_id, u_px, v_px, ang in fids_a:
             if m_id in self.kinematics.corner_fiducials:
                 observations.append((m_id, u_px, v_px, fx, fy, ang))
+
+        if not self.mock_hardware:
+            first_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in fids_a if m_id == first_id), None)
+            if first_match is not None:
+                self.serial.move_to(z_mm=z_tilt_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                self._check_pause_or_abort()
+                t_frame = self.vision.capture_stationary_frame(fx, fy, z_tilt_mm)
+                t_fids = self.vision.detect_all_aruco_fiducials(t_frame)
+                for m_id, u_t, v_t, _ in t_fids:
+                    if m_id == first_id:
+                        z_tilt_pairs.append(
+                            (first_id, first_match[0], first_match[1], u_t, v_t, fx, fy, z_tilt_mm - z_scan)
+                        )
+                        break
+                self.serial.move_to(z_mm=z_scan, feedrate_mm_s=self.config.feedrate_z_mm_s)
 
         step_x = self.config.calibration_step_x_mm
         step_y = self.config.calibration_step_y_mm
@@ -1005,6 +1026,20 @@ class GantryStateMachine:
                     observations.append((m_id, u_px, v_px, cx_m, cy_m, ang))
                     if primary_fid is None:
                         primary_fid = (m_id, u_px, v_px, ang)
+            if not self.mock_hardware and corner_id == 2:
+                c2_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in c_fids if m_id == 2), None)
+                if c2_match is not None:
+                    self.serial.move_to(z_mm=z_tilt_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
+                    self._check_pause_or_abort()
+                    t_frame2 = self.vision.capture_stationary_frame(cx_m, cy_m, z_tilt_mm)
+                    t_fids2 = self.vision.detect_all_aruco_fiducials(t_frame2)
+                    for m_id, u_t, v_t, _ in t_fids2:
+                        if m_id == 2:
+                            z_tilt_pairs.append(
+                                (2, c2_match[0], c2_match[1], u_t, v_t, cx_m, cy_m, z_tilt_mm - z_scan)
+                            )
+                            break
+                    self.serial.move_to(z_mm=z_scan, feedrate_mm_s=self.config.feedrate_z_mm_s)
 
         # 2C. Solve unified ground-truth Plate <-> Motor transform across all observed markers
         if observations:
@@ -1019,6 +1054,19 @@ class GantryStateMachine:
                     f"Plate yaw={cal_res['plate_yaw_deg']:+.2f}°, Cam skew={cal_res['cam_skew_deg']:+.2f}°, "
                     f"RMS err={cal_res['residual_rms_mm']:.3f} mm (max {cal_res['residual_max_mm']:.3f} mm)."
                 )
+                if z_tilt_pairs:
+                    tilt_res = self.kinematics.calibrate_z_tilt(z_tilt_pairs)
+                    if tilt_res is not None:
+                        self.log_event(
+                            f"Z-Tilt Calibration (markers {tilt_res['markers_used']}): "
+                            f"tilt=({tilt_res['cam_tilt_x']:+.5f}, {tilt_res['cam_tilt_y']:+.5f}) mm/mmZ, "
+                            f"offset=({tilt_res['offset_x_mm']:.2f}, {tilt_res['offset_y_mm']:.2f}) mm "
+                            f"(dOffset={tilt_res['delta_offset_x_mm']:+.2f}, {tilt_res['delta_offset_y_mm']:+.2f} mm)."
+                        )
+                    else:
+                        self.log_event(
+                            "Z-Tilt Calibration out of nominal bounds; keeping configured camera Z-tilt and offsets."
+                        )
                 self.reports.record_calibration(
                     calibrated=True,
                     origin_calibrated=True,
@@ -1829,37 +1877,21 @@ class GantryStateMachine:
         pick_z_down: float,
         weigh_z: float,
     ) -> None:
-        """Climbs upward from current Z/angle to `(weigh_z, weigh_servo_angle_deg)` symmetrically."""
+        """Climbs cleanly to `weigh_z` first, then rotates wrist servo to avoid Z+servo load spikes."""
+        del block, pick_z_down
         rot_delta = abs(self.serial.pose.angle_deg - self.config.weigh_servo_angle_deg)
-        rot_clear_z = self._safe_lift_rotate_z_down(
-            block, pick_z_down, weigh_z, cur_angle_deg=self.serial.pose.angle_deg
-        )
-        if rot_delta <= 4.0 or (
-            grip_my >= self.config.servo_safe_y_mm
-            and rot_clear_z >= self.serial.pose.z_mm - 0.5
-        ):
-            self.serial.move_to(
-                z_mm=weigh_z,
-                angle_deg=self.config.weigh_servo_angle_deg,
-                feedrate_mm_s=self.config.feedrate_z_mm_s,
-            )
-            return
-        if rot_clear_z < self.serial.pose.z_mm - 0.2:
-            self.serial.move_to(
-                z_mm=rot_clear_z,
-                feedrate_mm_s=self.config.feedrate_z_mm_s,
-            )
-        self.serial.move_to(
-            angle_deg=self.config.weigh_servo_angle_deg,
-            feedrate_mm_s=self.config.feedrate_fine_mm_s,
-        )
-        if not self.mock_hardware:
-            time.sleep(round(max(0.10, min(0.26, rot_delta / 400.0 + 0.08)), 3))
         if weigh_z < self.serial.pose.z_mm - 0.2:
             self.serial.move_to(
                 z_mm=weigh_z,
                 feedrate_mm_s=self.config.feedrate_z_mm_s,
             )
+        if rot_delta > 0.2 and (grip_my >= self.config.servo_safe_y_mm or rot_delta <= 4.0):
+            self.serial.move_to(
+                angle_deg=self.config.weigh_servo_angle_deg,
+                feedrate_mm_s=self.config.feedrate_fine_mm_s,
+            )
+            if not self.mock_hardware:
+                time.sleep(round(max(0.10, min(0.24, rot_delta / 400.0 + 0.08)), 3))
 
     def _execute_pick_weigh_and_stack(
         self,
@@ -1935,22 +1967,18 @@ class GantryStateMachine:
                     feedrate_mm_s=self.config.feedrate_travel_mm_s,
                 )
 
-                # 2. Symmetric conditioning dip: descend & rotate to (pre_tare_dip_z, servo_angle),
+                # 2. Symmetric conditioning dip: rotate servo first, then descend Z cleanly,
                 #    then climb to (weigh_z, A=0) identically to post-pick WEIGH.
                 need_rot = abs(servo_angle - self.serial.pose.angle_deg) > 0.2
                 need_desc = pre_tare_dip_z > self.serial.pose.z_mm + 0.5
-                if need_rot and need_desc:
-                    self.serial.move_to(
-                        z_mm=pre_tare_dip_z,
-                        angle_deg=servo_angle,
-                        feedrate_mm_s=self.config.feedrate_z_mm_s,
-                    )
-                elif need_rot:
+                if need_rot:
                     self.serial.move_to(
                         angle_deg=servo_angle,
                         feedrate_mm_s=self.config.feedrate_fine_mm_s,
                     )
-                elif need_desc:
+                    if need_desc and not self.mock_hardware:
+                        time.sleep(0.14)
+                if need_desc:
                     self.serial.move_to(z_mm=pre_tare_dip_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
                 self._lift_to_weigh_pose(block, grip_my, pick_z_down, weigh_z)
 
@@ -1960,21 +1988,17 @@ class GantryStateMachine:
                     settle_s=max(self.config.tare_settle_s, 0.30),
                 )
 
-                # 4. Descend & rotate to (open_z, servo_angle), open jaws, and guarded soft PICK
+                # 4. Rotate servo first, then descend to open_z, open jaws, and guarded soft PICK
                 need_rot = abs(servo_angle - self.serial.pose.angle_deg) > 0.2
                 need_desc = open_z > self.serial.pose.z_mm + 0.5
-                if need_rot and need_desc:
-                    self.serial.move_to(
-                        z_mm=open_z,
-                        angle_deg=servo_angle,
-                        feedrate_mm_s=self.config.feedrate_z_mm_s,
-                    )
-                elif need_rot:
+                if need_rot:
                     self.serial.move_to(
                         angle_deg=servo_angle,
                         feedrate_mm_s=self.config.feedrate_fine_mm_s,
                     )
-                elif need_desc:
+                    if need_desc and not self.mock_hardware:
+                        time.sleep(0.14)
+                if need_desc:
                     self.serial.move_to(z_mm=open_z, feedrate_mm_s=self.config.feedrate_z_mm_s)
 
                 self.serial.set_gripper(closed=False)  # Energize relay to open NC jaws

@@ -71,12 +71,16 @@ class EyeInHandKinematics:
         self.cam_skew_deg = cam_skew_deg
         self.offset_x_mm = offset_x_mm
         self.offset_y_mm = offset_y_mm
+        self.nominal_offset_x_mm = float(offset_x_mm)
+        self.nominal_offset_y_mm = float(offset_y_mm)
         self.cam_homed_z_above_plate_mm = cam_homed_z_above_plate_mm
         self.course_elevation_mm = course_elevation_mm
         self.cam_origin_x_mm = cam_origin_x_mm
         self.cam_origin_y_mm = cam_origin_y_mm
         self.cam_tilt_x_mm_per_mm_z = cam_tilt_x_mm_per_mm_z
         self.cam_tilt_y_mm_per_mm_z = cam_tilt_y_mm_per_mm_z
+        self.nominal_cam_tilt_x_mm_per_mm_z = float(cam_tilt_x_mm_per_mm_z)
+        self.nominal_cam_tilt_y_mm_per_mm_z = float(cam_tilt_y_mm_per_mm_z)
         self.corner_fiducials = corner_fiducials or {
             0: (7.5, 7.5),
             1: (7.5, 159.9),
@@ -446,6 +450,65 @@ class EyeInHandKinematics:
             "residual_rms_mm": self.residual_rms_mm,
             "residual_max_mm": self.residual_max_mm,
             "corner_residuals_mm": dict(self.corner_residuals_mm),
+        }
+
+    def calibrate_z_tilt(
+        self,
+        z_pairs: List[Tuple[int, float, float, float, float, float, float, float]],
+    ) -> Optional[dict]:
+        """
+        Measures live camera optical-axis Z-tilt (mm/mmZ) from stationary ArUco pairs
+        captured at Z=0 and Z=z1_mm (>= 10 mm), and shifts effective camera-to-gripper
+        offsets to compensate for any mount/boom pitch change relative to nominal tilt.
+        """
+        per_marker = []
+        tx_vals = []
+        ty_vals = []
+        for mid, u0, v0, u1, v1, _mx, _my, z1_mm in z_pairs:
+            if float(z1_mm) < 10.0:
+                continue
+            ratio = self._height_ratio(float(z1_mm), 0.0, 0.0)
+            u0_p = -(float(u0) - self.cx_px) * self.kx_mm_per_px
+            v0_p = (float(v0) - self.cy_px) * self.ky_mm_per_px
+            dx0_m, dy0_m = self._rotate_2d(u0_p, v0_p, self.cam_motor_skew_deg)
+
+            u1_p = -(float(u1) - self.cx_px) * (self.kx_mm_per_px * ratio)
+            v1_p = (float(v1) - self.cy_px) * (self.ky_mm_per_px * ratio)
+            dx1_m, dy1_m = self._rotate_2d(u1_p, v1_p, self.cam_motor_skew_deg)
+
+            tx_i = (dx1_m - dx0_m) / float(z1_mm)
+            ty_i = (dy1_m - dy0_m) / float(z1_mm)
+            tx_vals.append(tx_i)
+            ty_vals.append(ty_i)
+            per_marker.append((int(mid), round(tx_i, 5), round(ty_i, 5)))
+
+        if not tx_vals:
+            return None
+
+        tx = float(sum(tx_vals) / len(tx_vals))
+        ty = float(sum(ty_vals) / len(ty_vals))
+        if abs(tx) > 0.12 or abs(ty) > 0.12:
+            return None
+
+        h0_mm = self.cam_homed_z_above_plate_mm - self.course_elevation_mm
+        d_off_x = -(tx - self.nominal_cam_tilt_x_mm_per_mm_z) * h0_mm
+        d_off_y = -(ty - self.nominal_cam_tilt_y_mm_per_mm_z) * h0_mm
+        if abs(d_off_x) > 8.0 or abs(d_off_y) > 8.0:
+            return None
+
+        self.cam_tilt_x_mm_per_mm_z = round(tx, 5)
+        self.cam_tilt_y_mm_per_mm_z = round(ty, 5)
+        self.offset_x_mm = round(self.nominal_offset_x_mm + d_off_x, 2)
+        self.offset_y_mm = round(self.nominal_offset_y_mm + d_off_y, 2)
+        return {
+            "cam_tilt_x": self.cam_tilt_x_mm_per_mm_z,
+            "cam_tilt_y": self.cam_tilt_y_mm_per_mm_z,
+            "offset_x_mm": self.offset_x_mm,
+            "offset_y_mm": self.offset_y_mm,
+            "delta_offset_x_mm": round(d_off_x, 2),
+            "delta_offset_y_mm": round(d_off_y, 2),
+            "markers_used": [m for m, _, _ in per_marker],
+            "per_marker": per_marker,
         }
 
     def plate_transform_dict(self) -> Optional[dict]:

@@ -78,7 +78,8 @@ const unsigned long ESTOP_DEBOUNCE_MS  = 20UL;
 const float R_SENSE = 0.11f;
 
 // Values applied to steppers by the "setup" command
-const int SETUP_CURRENT_MA_XZ     = 350; // Calibrated 350mA for X and Z lead screws
+const int SETUP_CURRENT_MA_XZ     = 350; // Calibrated 350mA for X lead screw
+const int SETUP_CURRENT_MA_Z      = 450; // Higher vertical torque margin on Z lead screw (0.50x hold = 225 mA standby)
 const int SETUP_CURRENT_MA_Y_MOVE = 480; // Cool StealthChop2 8x DDS current (0.35x hold = ~168 mA standby)
 const int SETUP_MICROSTEPS        = 2;   // Z uses 2x
 const int SETUP_MICROSTEPS_X      = 8;   // X uses 8x
@@ -104,7 +105,8 @@ const float DEFAULT_MAX_SPEED_Y   = 5200.0f;  // 130.0 mm/s on 40mm/rev GT2 20T 
 const float DEFAULT_ACCEL_Y       = 14400.0f; // 360.0 mm/s^2 peak S-curve accel @ 8x
 const float DEFAULT_HOME_SPEED_Y  = 2800.0f;  // 70.0 mm/s (1.75 rev/s) @ 8x in native StealthChop2
 
-const int   DEFAULT_HOME_SENS     = 60;      // Homing sensitivity threshold for X and Z lead screws (SGTHRS=60)
+const int   DEFAULT_HOME_SENS     = 60;      // Homing sensitivity threshold for X lead screw (SGTHRS=60)
+const int   DEFAULT_HOME_SENS_Z   = 68;      // Calibrated Z StallGuard4 threshold @ 450 mA, 800 steps/s (triggers <= 136; premature ceiling hs=80)
 const int   DEFAULT_HOME_SENS_Y   = 56;      // Calibrated Y StallGuard4 threshold @ 2800 steps/s (triggers <= 112; cruise avg ~169, max ~194, premature ceiling hs=65)
 
 // X: Lead screw 8.0 mm/rev @ 8x microsteps -> 200.0 microsteps/mm.
@@ -170,6 +172,7 @@ const float TRAVEL_Z_MM = 76.7f;
 
 // Safe pull-away distances before homing so axes against bumpers have runway to accelerate
 const float HOME_BACKOFF_MM_XZ = 5.0f;
+const float HOME_BACKOFF_MM_Z  = 10.0f;  // Clears 3.8 mm (350 ms) blanking with 6.2 mm / 388 ms cruise runway (eliminates top-stop clunk)
 const float HOME_BACKOFF_MM_Y  = 25.0f;
 const unsigned long HOME_PRE_SETTLE_MS = 50;
 
@@ -283,7 +286,7 @@ const int NUM_AXES = 3;
 Axis axes[NUM_AXES] = {
   { "S1", 'X', PIN_STEP_1, PIN_DIR_1, PIN_DIAG_1, &stepper1, &driver1, false, DEFAULT_MAX_SPEED_X, DEFAULT_ACCEL_X, DEFAULT_HOME_SPEED_X,  SETUP_STALL_SENS_X, DEFAULT_HOME_SENS,   DEFAULT_STEPS_PER_MM_X, LEAD_SCREW_LEAD_MM,   DEFAULT_HOME_DIR_REVERSE_X, INVERT_DIR_X, SETUP_CURRENT_MA_XZ,     TRAVEL_X_MM, HOME_BACKOFF_MM_XZ, MAX_FEED_SPEED_X, STALL_SETTLE_MS_XZ, SETUP_MICROSTEPS_X },
   { "S2", 'Y', PIN_STEP_2, PIN_DIR_2, PIN_DIAG_2, &stepper2, &driver2, false, DEFAULT_MAX_SPEED_Y, DEFAULT_ACCEL_Y, DEFAULT_HOME_SPEED_Y,  SETUP_STALL_SENS_Y, DEFAULT_HOME_SENS_Y, DEFAULT_STEPS_PER_MM_Y, BELT_PULLEY_MM_REV_Y, DEFAULT_HOME_DIR_REVERSE_Y, INVERT_DIR_Y, SETUP_CURRENT_MA_Y_MOVE, TRAVEL_Y_MM, HOME_BACKOFF_MM_Y,  MAX_FEED_SPEED_Y, STALL_SETTLE_MS_Y,  SETUP_MICROSTEPS_Y },
-  { "S3", 'Z', PIN_STEP_3, PIN_DIR_3, PIN_DIAG_3, &stepper3, &driver3, false, DEFAULT_MAX_SPEED_Z, DEFAULT_ACCEL_Z, DEFAULT_HOME_SPEED_XZ, SETUP_STALL_SENS_Z, DEFAULT_HOME_SENS,   DEFAULT_STEPS_PER_MM_Z, LEAD_SCREW_LEAD_MM,   DEFAULT_HOME_DIR_REVERSE_Z, INVERT_DIR_Z, SETUP_CURRENT_MA_XZ,     TRAVEL_Z_MM, HOME_BACKOFF_MM_XZ, MAX_FEED_SPEED_Z, STALL_SETTLE_MS_XZ, SETUP_MICROSTEPS },
+  { "S3", 'Z', PIN_STEP_3, PIN_DIR_3, PIN_DIAG_3, &stepper3, &driver3, false, DEFAULT_MAX_SPEED_Z, DEFAULT_ACCEL_Z, DEFAULT_HOME_SPEED_XZ, SETUP_STALL_SENS_Z, DEFAULT_HOME_SENS_Z, DEFAULT_STEPS_PER_MM_Z, LEAD_SCREW_LEAD_MM,   DEFAULT_HOME_DIR_REVERSE_Z, INVERT_DIR_Z, SETUP_CURRENT_MA_Z,      TRAVEL_Z_MM, HOME_BACKOFF_MM_Z,  MAX_FEED_SPEED_Z, STALL_SETTLE_MS_XZ, SETUP_MICROSTEPS },
 };
 
 // Set when an ESTOP line or hardware E-STOP switch triggers
