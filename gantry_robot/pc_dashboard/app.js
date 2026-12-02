@@ -46,7 +46,7 @@ const EE_HOMED_Z = 97.6;
 const CAM_HOMED_X = 33.2;
 const CAM_HOMED_Y = 48.0;
 const CAM_HOMED_Z = 135.4;
-const EE_OFFSET_X = -4.38;
+const EE_OFFSET_X = -2.88;
 const EE_OFFSET_Y = -44.36;
 
 // Aluminum drop-off pedestal
@@ -1119,7 +1119,7 @@ function init3DScene() {
   const camPos = compiledCadMeta.cam_local_three || [-95.63, 120.86, -40.73];
   eyeCam.position.set(camPos[0], camPos[1] - 0.5, camPos[2]);
   eyeCam.up.set(0, 0, -1);
-  eyeCam.lookAt(camPos[0], 0, camPos[2]);
+  eyeCam.rotation.set(-Math.PI / 2, 0, 0);
   yStageGroup.add(eyeCam);
 
   fovConeGroup = new THREE.Group();
@@ -1155,7 +1155,7 @@ function applyCadModeTransforms() {
   const cadZ = compiledCadMeta.cad_motor_z_mm ?? 4.9;
   eyeCam.position.set(camPos[0], camPos[1] - 0.5, camPos[2]);
   eyeCam.up.set(0, 0, -1);
-  eyeCam.lookAt(camPos[0], 0, camPos[2]);
+  eyeCam.rotation.set(-Math.PI / 2, 0, 0);
   fovConeGroup.position.set(camPos[0], camPos[1], camPos[2]);
   rebuildFovCone(camPos[1] + cadZ - drawZ);
   const piv = compiledCadMeta.ee_pivot_three || [-96.6, 106.5, -1.5];

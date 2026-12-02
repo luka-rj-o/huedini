@@ -173,9 +173,9 @@ class GantryConfig:
     # Measured Z-tilt (+0.0207 mm/mmZ X, +0.0387 mm/mmZ Y) + Z=25 staged-block repicks (-1.815 X, -0.770 Y),
     # empirical -2.0 mm X laydown trim (-4.38 -> -2.38 X), +1.0 mm +X trim (-2.38 -> -3.38 X),
     # plus final +1.0 mm +X EE trim (-3.38 -> -4.38 X) and -1.0 mm -X Z-tilt trim (-4.38 -> -3.38 X),
-    # plus final -0.5 mm -X / -0.5 mm -Y trim (-3.38 -> -2.88 X, -44.36 -> -43.86 Y).
+    # plus final -0.5 mm -X / -0.5 mm -Y / +0.5 mm +Y trim (-3.38 -> -2.88 X, -44.36 Y).
     camera_to_gripper_offset_x_mm: float = -2.88
-    camera_to_gripper_offset_y_mm: float = -43.86
+    camera_to_gripper_offset_y_mm: float = -44.36
     cam_tilt_x_mm_per_mm_z: float = 0.0207
     cam_tilt_y_mm_per_mm_z: float = 0.0387
 
@@ -210,8 +210,11 @@ class GantryConfig:
             0: (0.0, 0.0),       # Bottom-Left (Marker #0)
         }
     )
-    calibration_step_x_mm: float = 20.0
+    calibration_step_x_mm: float = 25.0
     calibration_step_y_mm: float = 0.0
+    calibration_settle_s: float = 0.45
+    calibration_aruco_frames: int = 5
+    calibration_z_tilt_mm: float = 40.0
 
     # --- Global Scan Grid Coordinates (in motor travel coordinates within 227 x 128 mm envelope) ---
     # Column-serpentine 6-point (3x2) grid reaches Y=0.0 cleanly for rear-row coverage and finishes

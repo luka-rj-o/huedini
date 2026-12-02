@@ -912,6 +912,8 @@ class GantryStateMachine:
         self._auto_tare_scale("Phase 2 [CALIBRATING]")
 
         # Reset kinematic plate transform prior to fresh calibration
+        self.kinematics.kx_mm_per_px = self.config.default_kx_mm_per_px
+        self.kinematics.ky_mm_per_px = self.config.default_ky_mm_per_px
         self.kinematics.cam_origin_x_mm = self.config.nominal_cam_origin_x_mm
         self.kinematics.cam_origin_y_mm = self.config.nominal_cam_origin_y_mm
         self.kinematics.cam_skew_deg = self.config.default_cam_skew_deg
@@ -931,7 +933,9 @@ class GantryStateMachine:
         self.kinematics.calibrated = False
 
         z_scan = self.config.z_scan_mm
-        z_tilt_mm = 30.0
+        z_tilt_mm = float(getattr(self.config, "calibration_z_tilt_mm", 40.0))
+        cal_frames = max(1, int(getattr(self.config, "calibration_aruco_frames", 5)))
+        cal_settle_s = float(getattr(self.config, "calibration_settle_s", 0.45))
         z_tilt_pairs: List[Tuple[int, float, float, float, float, float, float, float]] = []
         corner_wps = dict(getattr(self.config, "calibration_corner_waypoints_mm", {}))
         if not corner_wps:
@@ -939,30 +943,70 @@ class GantryStateMachine:
 
         wp_items = list(corner_wps.items())
         first_id, (fx, fy) = wp_items[0]
+        step_x = self.config.calibration_step_x_mm
+        step_y = self.config.calibration_step_y_mm
 
-        # 2A. Visit primary corner fiducial & take 2-frame step for pixel scale (Kx, Ky)
+        # 2A. Visit primary corner fiducial & take pure-X 2-pose step (settled, no Z move in between)
+        observations = []  # (marker_id, u_px, v_px, motor_x, motor_y, angle_deg)
+        step_observations: List[Tuple[float, float, float, float, float, float, float, float]] = []
+
+        self.serial.move_to(x_mm=fx + step_x, y_mm=fy + step_y, z_mm=z_scan, angle_deg=0.0)
+        self._check_pause_or_abort()
+        fids_b = self.vision.capture_averaged_aruco_fiducials(
+            self.serial.pose.x_mm,
+            self.serial.pose.y_mm,
+            self.serial.pose.z_mm,
+            num_frames=cal_frames,
+            settle_s=cal_settle_s,
+        )
+        for m_id, u_px, v_px, ang in fids_b:
+            if m_id in self.kinematics.corner_fiducials:
+                observations.append((m_id, u_px, v_px, fx + step_x, fy + step_y, ang))
+
         self.log_event(
             f"Visiting Corner ArUco #{first_id} at motor ({fx:.1f}, {fy:.1f}, {z_scan:.1f}) mm..."
         )
         self.serial.move_to(x_mm=fx, y_mm=fy, z_mm=z_scan, angle_deg=0.0)
         self._check_pause_or_abort()
-
-        observations = []  # (marker_id, u_px, v_px, motor_x, motor_y, angle_deg)
-        frame_a = self.vision.capture_stationary_frame(
-            self.serial.pose.x_mm, self.serial.pose.y_mm, self.serial.pose.z_mm
+        fids_a = self.vision.capture_averaged_aruco_fiducials(
+            self.serial.pose.x_mm,
+            self.serial.pose.y_mm,
+            self.serial.pose.z_mm,
+            num_frames=cal_frames,
+            settle_s=cal_settle_s,
         )
-        fids_a = self.vision.detect_all_aruco_fiducials(frame_a)
         for m_id, u_px, v_px, ang in fids_a:
             if m_id in self.kinematics.corner_fiducials:
                 observations.append((m_id, u_px, v_px, fx, fy, ang))
 
+        # Match a marker seen in both Frame A and Frame B for initial pixel scale + camera-to-motor twist
+        fids_a_map = {m_id: (u_px, v_px, ang) for m_id, u_px, v_px, ang in fids_a}
+        fids_b_map = {m_id: (u_px, v_px, ang) for m_id, u_px, v_px, ang in fids_b}
+        common_ids = [mid for mid in fids_a_map if mid in fids_b_map and mid in self.kinematics.corner_fiducials]
+        primary_fid = None
+        if common_ids:
+            scale_id = first_id if first_id in common_ids else common_ids[0]
+            u1, v1, a1 = fids_a_map[scale_id]
+            u2, v2, _a2 = fids_b_map[scale_id]
+            primary_fid = (scale_id, u1, v1, a1)
+            try:
+                kx, ky = self.kinematics.compute_auto_scale(u1, v1, u2, v2, step_x, step_y)
+                step_observations.append((u1, v1, fx, fy, u2, v2, fx + step_x, fy + step_y))
+                self.log_event(
+                    f"Auto-Scale calibrated on Marker #{scale_id}: Kx={kx:.4f} mm/px, Ky={ky:.4f} mm/px at Z={z_scan:.0f} mm."
+                )
+            except Exception as exc:
+                self.log_event(f"Auto-Scale step failed ({exc}); keeping Kx={self.kinematics.kx_mm_per_px:.4f} mm/px.")
+
+        # Measure Z-tilt on Marker #1 strictly AFTER the XY step
         if not self.mock_hardware:
-            first_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in fids_a if m_id == first_id), None)
+            first_match = fids_a_map.get(first_id)
             if first_match is not None:
                 self.serial.move_to(z_mm=z_tilt_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
                 self._check_pause_or_abort()
-                t_frame = self.vision.capture_stationary_frame(fx, fy, z_tilt_mm)
-                t_fids = self.vision.detect_all_aruco_fiducials(t_frame)
+                t_fids = self.vision.capture_averaged_aruco_fiducials(
+                    fx, fy, z_tilt_mm, num_frames=cal_frames, settle_s=cal_settle_s
+                )
                 for m_id, u_t, v_t, _ in t_fids:
                     if m_id == first_id:
                         z_tilt_pairs.append(
@@ -971,68 +1015,74 @@ class GantryStateMachine:
                         break
                 self.serial.move_to(z_mm=z_scan, feedrate_mm_s=self.config.feedrate_z_mm_s)
 
-        step_x = self.config.calibration_step_x_mm
-        step_y = self.config.calibration_step_y_mm
-        self.serial.move_to(x_mm=fx + step_x, y_mm=fy + step_y, z_mm=z_scan, angle_deg=0.0)
-        self._check_pause_or_abort()
-
-        frame_b = self.vision.capture_stationary_frame(
-            self.serial.pose.x_mm, self.serial.pose.y_mm, self.serial.pose.z_mm
-        )
-        fids_b = self.vision.detect_all_aruco_fiducials(frame_b)
-        for m_id, u_px, v_px, ang in fids_b:
-            if m_id in self.kinematics.corner_fiducials:
-                observations.append((m_id, u_px, v_px, fx + step_x, fy + step_y, ang))
-
-        # Match a marker seen in both Frame A and Frame B for local pixel scale + camera-to-motor twist
-        step_obs = None
-        fids_a_map = {m_id: (u_px, v_px, ang) for m_id, u_px, v_px, ang in fids_a}
-        fids_b_map = {m_id: (u_px, v_px, ang) for m_id, u_px, v_px, ang in fids_b}
-        common_ids = [mid for mid in fids_a_map if mid in fids_b_map and mid in self.kinematics.corner_fiducials]
-        primary_fid = None
-        if common_ids:
-            scale_id = first_id if first_id in common_ids else common_ids[0]
-            u1, v1, _a1 = fids_a_map[scale_id]
-            u2, v2, a2 = fids_b_map[scale_id]
-            primary_fid = (scale_id, u2, v2, a2)
-            try:
-                kx, ky = self.kinematics.compute_auto_scale(u1, v1, u2, v2, step_x, step_y)
-                step_obs = (u1, v1, fx, fy, u2, v2, fx + step_x, fy + step_y)
-                self.log_event(
-                    f"Auto-Scale calibrated on Marker #{scale_id}: Kx={kx:.4f} mm/px, Ky={ky:.4f} mm/px at Z={z_scan:.0f} mm."
-                )
-            except Exception as exc:
-                self.log_event(f"Auto-Scale step failed ({exc}); keeping Kx={self.kinematics.kx_mm_per_px:.4f} mm/px.")
-
         # 2B. Visit the remaining 3 corner ArUco markers to cross-reference full course geometry
         for corner_id, (cx_m, cy_m) in wp_items[1:]:
             self._check_pause_or_abort()
+            c2_step_fids: List[Tuple[int, float, float, float]] = []
+            s2x = cx_m - step_x
+            s2y = cy_m - step_y
+            has_c2_step = (
+                corner_id == 2
+                and math.hypot(step_x, step_y) >= 5.0
+                and 0.0 <= s2x <= self.config.travel_x_mm
+                and 0.0 <= s2y <= self.config.travel_y_mm
+            )
+            if has_c2_step:
+                self.serial.move_to(x_mm=s2x, y_mm=s2y, z_mm=z_scan, angle_deg=0.0)
+                self._check_pause_or_abort()
+                c2_step_fids = self.vision.capture_averaged_aruco_fiducials(
+                    self.serial.pose.x_mm,
+                    self.serial.pose.y_mm,
+                    self.serial.pose.z_mm,
+                    num_frames=cal_frames,
+                    settle_s=cal_settle_s,
+                )
+                for m_id, u_px, v_px, ang in c2_step_fids:
+                    if m_id in self.kinematics.corner_fiducials:
+                        observations.append((m_id, u_px, v_px, s2x, s2y, ang))
+
             self.log_event(
                 f"Scanning Corner ArUco #{corner_id} at motor ({cx_m:.1f}, {cy_m:.1f}, {z_scan:.1f}) mm..."
             )
             self.serial.move_to(x_mm=cx_m, y_mm=cy_m, z_mm=z_scan, angle_deg=0.0)
             self._check_pause_or_abort()
-            c_frame = self.vision.capture_stationary_frame(
-                self.serial.pose.x_mm, self.serial.pose.y_mm, self.serial.pose.z_mm
+            c_fids = self.vision.capture_averaged_aruco_fiducials(
+                self.serial.pose.x_mm,
+                self.serial.pose.y_mm,
+                self.serial.pose.z_mm,
+                num_frames=cal_frames,
+                settle_s=cal_settle_s,
             )
-            c_fids = self.vision.detect_all_aruco_fiducials(c_frame)
             if not any(m_id == corner_id for m_id, *_ in c_fids):
-                c_frame = self.vision.capture_stationary_frame(
-                    self.serial.pose.x_mm, self.serial.pose.y_mm, self.serial.pose.z_mm
+                c_fids = self.vision.capture_averaged_aruco_fiducials(
+                    self.serial.pose.x_mm,
+                    self.serial.pose.y_mm,
+                    self.serial.pose.z_mm,
+                    num_frames=cal_frames,
+                    settle_s=0.15,
                 )
-                c_fids = self.vision.detect_all_aruco_fiducials(c_frame)
             for m_id, u_px, v_px, ang in c_fids:
                 if m_id in self.kinematics.corner_fiducials:
                     observations.append((m_id, u_px, v_px, cx_m, cy_m, ang))
                     if primary_fid is None:
                         primary_fid = (m_id, u_px, v_px, ang)
+
+            if corner_id == 2 and has_c2_step:
+                c2_s_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in c2_step_fids if m_id == 2), None)
+                c2_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in c_fids if m_id == 2), None)
+                if c2_s_match is not None and c2_match is not None:
+                    step_observations.append(
+                        (c2_s_match[0], c2_s_match[1], s2x, s2y, c2_match[0], c2_match[1], cx_m, cy_m)
+                    )
+
             if not self.mock_hardware and corner_id == 2:
                 c2_match = next(((u_px, v_px) for m_id, u_px, v_px, _ in c_fids if m_id == 2), None)
                 if c2_match is not None:
                     self.serial.move_to(z_mm=z_tilt_mm, feedrate_mm_s=self.config.feedrate_z_mm_s)
                     self._check_pause_or_abort()
-                    t_frame2 = self.vision.capture_stationary_frame(cx_m, cy_m, z_tilt_mm)
-                    t_fids2 = self.vision.detect_all_aruco_fiducials(t_frame2)
+                    t_fids2 = self.vision.capture_averaged_aruco_fiducials(
+                        cx_m, cy_m, z_tilt_mm, num_frames=cal_frames, settle_s=cal_settle_s
+                    )
                     for m_id, u_t, v_t, _ in t_fids2:
                         if m_id == 2:
                             z_tilt_pairs.append(
@@ -1045,27 +1095,30 @@ class GantryStateMachine:
         if observations:
             try:
                 cal_res = self.kinematics.calibrate_from_fiducials(
-                    observations, step_observation=step_obs
+                    observations,
+                    step_observation=step_observations[0] if step_observations else None,
+                    step_observations=step_observations,
                 )
                 detected_ids = cal_res["markers_detected"]
                 self.log_event(
                     f"Ground-Truth Calibration [{cal_res['mode']}] using ArUcos {detected_ids}: "
                     f"Cam origin=({cal_res['cam_origin_x_mm']:.2f}, {cal_res['cam_origin_y_mm']:.2f}) mm, "
                     f"Plate yaw={cal_res['plate_yaw_deg']:+.2f}°, Cam skew={cal_res['cam_skew_deg']:+.2f}°, "
+                    f"Kx={self.kinematics.kx_mm_per_px:.4f} mm/px, "
                     f"RMS err={cal_res['residual_rms_mm']:.3f} mm (max {cal_res['residual_max_mm']:.3f} mm)."
                 )
                 if z_tilt_pairs:
                     tilt_res = self.kinematics.calibrate_z_tilt(z_tilt_pairs)
                     if tilt_res is not None:
                         self.log_event(
-                            f"Z-Tilt Calibration (markers {tilt_res['markers_used']}): "
+                            f"Z-Tilt Calibration (markers {tilt_res['markers_used']}, per_marker={tilt_res['per_marker']}): "
                             f"tilt=({tilt_res['cam_tilt_x']:+.5f}, {tilt_res['cam_tilt_y']:+.5f}) mm/mmZ, "
                             f"offset=({tilt_res['offset_x_mm']:.2f}, {tilt_res['offset_y_mm']:.2f}) mm "
                             f"(dOffset={tilt_res['delta_offset_x_mm']:+.2f}, {tilt_res['delta_offset_y_mm']:+.2f} mm)."
                         )
                     else:
                         self.log_event(
-                            "Z-Tilt Calibration out of nominal bounds; keeping configured camera Z-tilt and offsets."
+                            "Z-Tilt Calibration out of nominal/consistency bounds; keeping configured camera Z-tilt and offsets."
                         )
                 self.reports.record_calibration(
                     calibrated=True,

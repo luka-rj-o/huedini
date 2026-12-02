@@ -281,12 +281,15 @@ class EyeInHandKinematics:
         self,
         observations: List[Tuple[int, float, float, float, float, Optional[float]]],
         step_observation: Optional[Tuple[float, float, float, float, float, float, float, float]] = None,
+        step_observations: Optional[List[Tuple[float, float, float, float, float, float, float, float]]] = None,
     ) -> dict:
         """
         Multi-corner ArUco Ground-Truth Calibration (supports 1..4 corner markers).
         Each observation is (marker_id, u_px, v_px, motor_x_mm, motor_y_mm, fid_angle_deg).
-        Optional step_observation is (u1, v1, mx1, my1, u2, v2, mx2, my2) from a known motor step
-        to decouple camera housing twist (cam_motor_skew_deg) from course plate yaw (plate_yaw_deg).
+        Optional step_observation / step_observations contain (u1, v1, mx1, my1, u2, v2, mx2, my2)
+        from known motor steps to decouple camera housing twist (cam_motor_skew_deg) from course
+        plate yaw (plate_yaw_deg). With >= 2 corner markers, kx=ky is also jointly refined from
+        the rigid multi-corner geometry.
 
         Solves the global Motor-Frame Camera <-> Plate transform:
           P = A @ C + t
@@ -319,6 +322,7 @@ class EyeInHandKinematics:
                 "plate_yaw_deg": self.plate_yaw_deg,
                 "scale_x": self.plate_scale_x,
                 "scale_y": self.plate_scale_y,
+                "kx_mm_per_px": round(self.kx_mm_per_px, 5),
                 "residual_rms_mm": 0.0,
                 "residual_max_mm": 0.0,
                 "corner_residuals_mm": dict(self.corner_residuals_mm),
@@ -337,32 +341,64 @@ class EyeInHandKinematics:
         else:
             cam_in_plate_deg = self.cam_skew_deg
 
+        all_steps: List[Tuple[float, float, float, float, float, float, float, float]] = []
+        if step_observations:
+            all_steps.extend(step_observations)
+        if step_observation is not None and step_observation not in all_steps:
+            all_steps.append(step_observation)
+
         cam_in_motor_deg = cam_in_plate_deg
         has_step_skew = False
-        if step_observation is not None:
-            u1, v1, mx1, my1, u2, v2, mx2, my2 = step_observation
+        step_skew_samples: List[float] = []
+        for u1, v1, mx1, my1, u2, v2, mx2, my2 in all_steps:
             if math.hypot(mx2 - mx1, my2 - my1) >= 5.0 and math.hypot(u2 - u1, v2 - v1) >= 5.0:
                 du_p = -(u2 - u1) * self.kx_mm_per_px
                 dv_p = (v2 - v1) * self.ky_mm_per_px
                 motor_ang = math.degrees(math.atan2(my2 - my1, mx2 - mx1))
                 sensor_ang = math.degrees(math.atan2(-dv_p, -du_p))
-                cam_in_motor_deg = self._wrap_deg(motor_ang - sensor_ang)
-                has_step_skew = True
+                step_skew_samples.append(self._wrap_deg(motor_ang - sensor_ang))
+        if step_skew_samples:
+            sin_s = sum(math.sin(math.radians(a)) for a in step_skew_samples)
+            cos_s = sum(math.cos(math.radians(a)) for a in step_skew_samples)
+            cam_in_motor_deg = self._wrap_deg(math.degrees(math.atan2(sin_s, cos_s)))
+            has_step_skew = True
 
+        M_arr = np.array(
+            [[best_by_id[mid][3], best_by_id[mid][4]] for mid in ordered_ids], dtype=float
+        )
+        S_arr = np.array(
+            [
+                [-(best_by_id[mid][1] - self.cx_px), (best_by_id[mid][2] - self.cy_px)]
+                for mid in ordered_ids
+            ],
+            dtype=float,
+        )
         P_arr = np.array([self.corner_fiducials[mid] for mid in ordered_ids], dtype=float)
+        M_c = M_arr - M_arr.mean(axis=0)
+        P_c = P_arr - P_arr.mean(axis=0)
+
+        k_cur = float(0.5 * (self.kx_mm_per_px + self.ky_mm_per_px))
         A = np.eye(2, dtype=float)
         t = np.zeros(2, dtype=float)
         mode = "multi_corner_similarity"
 
-        for _ in range(3):
-            C_list = []
-            for mid in ordered_ids:
-                _m, u_px, v_px, mx, my, _ang, _d2 = best_by_id[mid]
-                u_prime = -(u_px - self.cx_px) * self.kx_mm_per_px
-                v_prime = (v_px - self.cy_px) * self.ky_mm_per_px
-                dx_m, dy_m = self._rotate_2d(u_prime, v_prime, cam_in_motor_deg)
-                C_list.append([mx + dx_m, my + dy_m])
-            C_arr = np.array(C_list, dtype=float)
+        for _ in range(4):
+            D_arr = np.array(
+                [self._rotate_2d(float(sx), float(sy), cam_in_motor_deg) for sx, sy in S_arr],
+                dtype=float,
+            )
+            C_arr = M_arr + k_cur * D_arr
+
+            # Jointly refine isotropic camera pixel scale k_cur from multi-corner rigid geometry
+            R_rigid, _ = self._fit_similarity_2d(C_arr, P_arr, min_scale=1.0, max_scale=1.0)
+            D_c = D_arr - D_arr.mean(axis=0)
+            denom_d = float(np.sum(D_c[:, 0] ** 2 + D_c[:, 1] ** 2))
+            if denom_d >= 4000.0:
+                target_d = (P_c @ R_rigid) - M_c
+                k_cand = float(np.sum(D_c * target_d)) / denom_d
+                if 0.18 <= k_cand <= 0.35:
+                    k_cur = k_cand
+                    C_arr = M_arr + k_cur * D_arr
 
             if len(ordered_ids) >= 3:
                 cand_A, cand_t = self._fit_affine_2d(C_arr, P_arr)
@@ -378,19 +414,18 @@ class EyeInHandKinematics:
 
             # P = A @ C + t maps Motor -> Plate, so plate rotation wrt motor is -atan2(A[1,0], A[0,0])
             plate_yaw_deg = -math.degrees(math.atan2(float(A[1, 0]), float(A[0, 0])))
-            if has_step_skew:
-                break
-            cam_in_motor_deg = self._wrap_deg(plate_yaw_deg + cam_in_plate_deg)
+            if not has_step_skew:
+                cam_in_motor_deg = self._wrap_deg(plate_yaw_deg + cam_in_plate_deg)
 
-        # Finalize residuals with converged cam_in_motor_deg
-        C_final = []
-        for mid in ordered_ids:
-            _m, u_px, v_px, mx, my, _ang, _d2 = best_by_id[mid]
-            u_prime = -(u_px - self.cx_px) * self.kx_mm_per_px
-            v_prime = (v_px - self.cy_px) * self.ky_mm_per_px
-            dx_m, dy_m = self._rotate_2d(u_prime, v_prime, cam_in_motor_deg)
-            C_final.append([mx + dx_m, my + dy_m])
-        C_arr = np.array(C_final, dtype=float)
+        self.kx_mm_per_px = float(k_cur)
+        self.ky_mm_per_px = float(k_cur)
+
+        # Finalize residuals with converged k_cur and cam_in_motor_deg
+        D_final = np.array(
+            [self._rotate_2d(float(sx), float(sy), cam_in_motor_deg) for sx, sy in S_arr],
+            dtype=float,
+        )
+        C_arr = M_arr + k_cur * D_final
 
         if len(ordered_ids) >= 3 and "affine" in mode:
             cand_A, cand_t = self._fit_affine_2d(C_arr, P_arr)
@@ -447,6 +482,7 @@ class EyeInHandKinematics:
             "plate_yaw_deg": self.plate_yaw_deg,
             "scale_x": self.plate_scale_x,
             "scale_y": self.plate_scale_y,
+            "kx_mm_per_px": round(self.kx_mm_per_px, 5),
             "residual_rms_mm": self.residual_rms_mm,
             "residual_max_mm": self.residual_max_mm,
             "corner_residuals_mm": dict(self.corner_residuals_mm),
@@ -484,6 +520,10 @@ class EyeInHandKinematics:
 
         if not tx_vals:
             return None
+
+        if len(tx_vals) >= 2:
+            if (max(tx_vals) - min(tx_vals)) > 0.035 or (max(ty_vals) - min(ty_vals)) > 0.035:
+                return None
 
         tx = float(sum(tx_vals) / len(tx_vals))
         ty = float(sum(ty_vals) / len(ty_vals))

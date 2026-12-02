@@ -258,6 +258,7 @@ class VisionPipeline:
         camera_x_mm: float,
         camera_y_mm: float,
         camera_z_mm: float,
+        settle_s: Optional[float] = None,
     ) -> np.ndarray:
         """
         Stop-and-Capture Rule:
@@ -270,9 +271,14 @@ class VisionPipeline:
 
         with self._cam_lock:
             # Let gantry vibrations settle before capturing to prevent motion blur
-            settle_s = max(0.0, float(getattr(self.config, "scan_settle_s", 0.35)))
-            if settle_s > 0.0:
-                time.sleep(settle_s)
+            eff_settle = max(
+                0.0,
+                float(getattr(self.config, "scan_settle_s", 0.35))
+                if settle_s is None
+                else float(settle_s),
+            )
+            if eff_settle > 0.0:
+                time.sleep(eff_settle)
 
             backoffs = (0.6, 1.4)
             total_attempts = len(backoffs) + 1
@@ -822,6 +828,100 @@ class VisionPipeline:
         else:
             self._encode_annotated_preview(annotated, "ArUco search: no marker in view")
 
+        return [(r[1], r[2], r[3], r[4]) for r in results]
+
+    def capture_averaged_aruco_fiducials(
+        self,
+        camera_x_mm: float,
+        camera_y_mm: float,
+        camera_z_mm: float,
+        num_frames: int = 5,
+        settle_s: Optional[float] = None,
+    ) -> List[Tuple[int, float, float, float]]:
+        """
+        Captures `num_frames` stationary frames and returns median (u_px, v_px) and circular-mean
+        angle per detected ArUco marker to suppress subpixel/vibration jitter during Phase 2.
+        """
+        if self.mock_hardware or int(num_frames) <= 1:
+            frame = self.capture_stationary_frame(
+                camera_x_mm, camera_y_mm, camera_z_mm, settle_s=settle_s
+            )
+            return self.detect_all_aruco_fiducials(frame)
+
+        frame0 = self.capture_stationary_frame(
+            camera_x_mm, camera_y_mm, camera_z_mm, settle_s=settle_s
+        )
+        corners0, ids0 = self._detect_raw_aruco(frame0)
+        if ids0 is None or len(ids0) == 0:
+            frame0 = self.capture_stationary_frame(
+                camera_x_mm, camera_y_mm, camera_z_mm, settle_s=0.15
+            )
+            corners0, ids0 = self._detect_raw_aruco(frame0)
+            if ids0 is None or len(ids0) == 0:
+                self._encode_annotated_preview(frame0.copy(), "ArUco search: no marker in view")
+                return []
+
+        h, w = frame0.shape[:2]
+        pad = 45
+        samples: Dict[int, List[Tuple[float, float, float]]] = {}
+        rois: Dict[int, Tuple[int, int, int, int]] = {}
+        for marker_corners, marker_id in zip(corners0, ids0.flatten()):
+            m_id = int(marker_id)
+            pts = marker_corners[0]
+            u_px = float(np.mean(pts[:, 0]))
+            v_px = float(np.mean(pts[:, 1]))
+            ang = self._marker_angle_deg(pts)
+            samples.setdefault(m_id, []).append((u_px, v_px, ang))
+            if m_id not in rois:
+                rx0 = max(0, int(math.floor(float(np.min(pts[:, 0])))) - pad)
+                ry0 = max(0, int(math.floor(float(np.min(pts[:, 1])))) - pad)
+                rx1 = min(w, int(math.ceil(float(np.max(pts[:, 0])))) + pad)
+                ry1 = min(h, int(math.ceil(float(np.max(pts[:, 1])))) + pad)
+                rois[m_id] = (rx0, ry0, rx1, ry1)
+
+        for _ in range(max(0, int(num_frames) - 1)):
+            with self._cam_lock:
+                if self._cap is None or not self._cap.isOpened():
+                    break
+                grab_ok = self._cap.grab()
+                ok, frame_k = self._cap.read() if grab_ok else (False, None)
+            if not ok or frame_k is None:
+                continue
+
+            for m_id, (rx0, ry0, rx1, ry1) in rois.items():
+                if rx1 - rx0 < 24 or ry1 - ry0 < 24:
+                    continue
+                rcorners, rids = self._detect_raw_aruco(frame_k[ry0:ry1, rx0:rx1])
+                if rids is None or len(rids) == 0:
+                    continue
+                for rc, rid in zip(rcorners, rids.flatten()):
+                    if int(rid) == m_id:
+                        pts_k = rc[0].astype(float).copy()
+                        pts_k[:, 0] += rx0
+                        pts_k[:, 1] += ry0
+                        u_k = float(np.mean(pts_k[:, 0]))
+                        v_k = float(np.mean(pts_k[:, 1]))
+                        ang_k = self._marker_angle_deg(pts_k)
+                        samples[m_id].append((u_k, v_k, ang_k))
+                        break
+
+        cx, cy = self.config.frame_width / 2.0, self.config.frame_height / 2.0
+        annotated = frame0.copy()
+        cv2.aruco.drawDetectedMarkers(annotated, corners0, ids0)
+        results: List[Tuple[float, int, float, float, float]] = []
+        for m_id, pts_list in samples.items():
+            u_med = float(np.median([p[0] for p in pts_list]))
+            v_med = float(np.median([p[1] for p in pts_list]))
+            sin_sum = sum(math.sin(math.radians(p[2])) for p in pts_list)
+            cos_sum = sum(math.cos(math.radians(p[2])) for p in pts_list)
+            ang_mean = math.degrees(math.atan2(sin_sum, cos_sum))
+            dist_center = (u_med - cx) ** 2 + (v_med - cy) ** 2
+            results.append((dist_center, m_id, u_med, v_med, ang_mean))
+            cv2.circle(annotated, (int(u_med), int(v_med)), 6, (0, 255, 0), -1)
+
+        results.sort(key=lambda c: c[0])
+        summary = ", ".join(f"#{r[1]}({r[2]:.0f},{r[3]:.0f})" for r in results)
+        self._encode_annotated_preview(annotated, f"ArUco (med/{int(num_frames)}f): {summary}")
         return [(r[1], r[2], r[3], r[4]) for r in results]
 
     def detect_aruco_fiducial(
